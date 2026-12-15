@@ -120,11 +120,6 @@ data class VirtualGamepadLayoutConfig(
     fun withAlpha(next: Float): VirtualGamepadLayoutConfig =
         copy(alpha = next.coerceIn(MIN_ALPHA, MAX_ALPHA))
 
-    fun withHapticStrength(next: Float): VirtualGamepadLayoutConfig {
-        val clamped = next.coerceIn(0f, 1f)
-        return copy(hapticStrength = clamped, haptic = clamped > 0.01f)
-    }
-
     fun withRumbleStrength(next: Float): VirtualGamepadLayoutConfig =
         copy(rumbleStrength = next.coerceIn(0f, 1f))
 

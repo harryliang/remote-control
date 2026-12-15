@@ -2,19 +2,8 @@ name: iOS
 
 on:
   push:
-    branches: ["ios"]
-    tags: ["ios-v*"]
-    paths: &ios_paths
-      - "apps/rc-ios/**"
-      - "crates/**"
-      - "apps/rc-relay/**"
-      - "vendor/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/ios.yml"
-  pull_request:
-    branches: ["ios"]
-    paths: *ios_paths
+    tags:
+      - "ios-v*"
   workflow_dispatch:
     inputs:
       runner:

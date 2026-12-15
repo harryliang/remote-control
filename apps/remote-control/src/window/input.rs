@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
 };
 
@@ -10,14 +11,15 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-            SetCapture, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_END, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
-            VK_MENU, VK_NUMLOCK, VK_RBUTTON, VK_SCROLL, VK_SHIFT,
+            SetCapture, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
+            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RBUTTON, VK_RWIN, VK_SCROLL, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
 };
 
 use crate::{
+    hotkeys::Action,
     keys::{self, KeyRouter, Mods, Route},
     log,
     proto::Msg,
@@ -25,7 +27,7 @@ use crate::{
 };
 
 use super::{
-    STATE, WM_APP_GAME_MOUSE, WM_APP_LOCK_KEYS, WM_APP_RELEASE, close, fullscreen, game_mouse, hand_off,
+    STATE, WM_APP_GAME_MOUSE, WM_APP_LOCK_KEYS, close, fullscreen, game_mouse, hand_off,
     hands_off_to, hwnd, invalidate_caption, pick_monitor, picture, refresh_cursor, send, set_host_cursor,
     show_title, sibling_foreground_state,
 };
@@ -48,6 +50,7 @@ static GAMEPAD_RESYNC_EPOCH: AtomicU64 = AtomicU64::new(0);
 struct UiInputState {
     hook: Option<HHOOK>,
     router: KeyRouter,
+    ordinary_shortcuts: HashSet<u32>,
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
     releasing_capture: bool,
 }
@@ -174,7 +177,10 @@ pub(super) fn install_hook() {
 }
 
 pub(super) fn remove_hook() {
-    if let Some(h) = UI_INPUT.with_borrow_mut(|ui| ui.hook.take()) {
+    if let Some(h) = UI_INPUT.with_borrow_mut(|ui| {
+        ui.router.reset_shortcuts();
+        ui.hook.take()
+    }) {
         unsafe {
             let _ = UnhookWindowsHookEx(h);
         }
@@ -375,8 +381,15 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let scan = event_scan(kb.vkCode, kb.scanCode, kb.flags.0 & LLKHF_EXTENDED.0 != 0);
     // Keys the hook swallows never reach this state, so it holds only what
     // the local system saw.
-    let local = Mods { ctrl: async_down(VK_CONTROL), alt: async_down(VK_MENU), shift: async_down(VK_SHIFT) };
-    let route = UI_INPUT.with_borrow_mut(|ui| ui.router.route(kb.vkCode, scan, down, local));
+    let local = Mods {
+        ctrl: async_down(VK_CONTROL), alt: async_down(VK_MENU), shift: async_down(VK_SHIFT),
+        win: async_down(VK_LWIN) || async_down(VK_RWIN),
+    };
+    let mut bindings = super::viewer_hotkeys();
+    if !super::boss_available() {
+        bindings = bindings.with(Action::Boss, None).unwrap_or(bindings);
+    }
+    let route = UI_INPUT.with_borrow_mut(|ui| ui.router.route(kb.vkCode, scan, down, local, bindings));
     if STATE.get().is_some_and(|s| s.hook_test) {
         log!(
             "hook: vk {:#04x} scan {scan:#06x} {} -> {route:?}",
@@ -401,26 +414,15 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
             }
             true
         }
-        Route::Quit => {
-            send(Msg::ReleaseAll);
-            clear_router();
-            close();
-            true
-        }
-        Route::Sas => {
-            // Ctrl+Alt+Del itself never reaches the hook; Ctrl+Alt+End stands in for it.
-            send(Msg::ReleaseAll);
-            clear_router();
-            send(Msg::SendSas);
-            true
-        }
-        Route::Release => {
-            // Stop routing at once; the hook itself is removed outside its own callback.
-            if let Some(s) = STATE.get() {
+        Route::Shortcut(action) => {
+            // Do not close a window, switch fullscreen or contact the tray inside the hook.
+            if action == Action::Release && let Some(s) = STATE.get() {
                 s.captured.store(false, Ordering::Relaxed);
             }
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_APP_RELEASE, WPARAM(0), LPARAM(0));
+            if let Err(err) = unsafe {
+                PostMessageW(Some(hwnd), super::WM_APP_SESSION_SHORTCUT, WPARAM(action as usize), LPARAM(0))
+            } {
+                log!("shortcut dispatch: {err}");
             }
             true
         }
@@ -535,33 +537,38 @@ fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
 /// none while it is (it swallows what it sends). False to let Windows handle the key.
 pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     let vk = wparam.0 as u32;
-    let hotkey = pressed && down(VK_CONTROL) && down(VK_MENU) && down(VK_SHIFT);
-    if hotkey && vk == 'Q' as u32 {
-        send(Msg::ReleaseAll);
-        unsafe {
-            let _ = DestroyWindow(hwnd());
+    let repeated = pressed && (lparam.0 & (1 << 30)) != 0;
+    let was_shortcut = UI_INPUT.with_borrow_mut(|ui| {
+        if repeated {
+            ui.ordinary_shortcuts.contains(&vk)
+        } else {
+            let consumed = ui.ordinary_shortcuts.remove(&vk);
+            !pressed && consumed
+        }
+    });
+    if was_shortcut {
+        return true;
+    }
+    if hook_on() {
+        return true;
+    }
+    let mods = Mods {
+        ctrl: down(VK_CONTROL), alt: down(VK_MENU), shift: down(VK_SHIFT),
+        win: down(VK_LWIN) || down(VK_RWIN),
+    };
+    if pressed && let Some(action) = keys::shortcut(super::viewer_hotkeys(), vk, mods, false) {
+        if !repeated {
+            UI_INPUT.with_borrow_mut(|ui| ui.ordinary_shortcuts.insert(vk));
+            run_shortcut(action);
         }
         return true;
     }
-    if hotkey && let Some(m) = keys::monitor_key(vk) {
+    if pressed && mods.ctrl && mods.alt && mods.shift && !mods.win && let Some(m) = keys::monitor_key(vk) {
         pick_monitor(m);
         return true;
     }
     if !active() {
         return false;
-    }
-    if hook_on() {
-        return true;
-    }
-    if hotkey && vk == 'Z' as u32 {
-        release();
-        return true;
-    }
-    if pressed && vk == VK_END.0 as u32 && down(VK_CONTROL) && down(VK_MENU) {
-        // Ctrl+Alt+Del itself never reaches a window; Ctrl+Alt+End stands in for it.
-        send(Msg::ReleaseAll);
-        send(Msg::SendSas);
-        return true;
     }
     let scan = event_scan(vk, ((lparam.0 >> 16) & 0xff) as u32, (lparam.0 >> 24) & 1 == 1);
     if scan == 0 {
@@ -569,6 +576,23 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     }
     send(Msg::Key { scan, down: pressed });
     true
+}
+
+pub(super) fn run_shortcut(action: Action) {
+    if super::boss_hidden() {
+        return;
+    }
+    match action {
+        Action::Boss => super::ask_tray_to_toggle_boss(),
+        Action::Fullscreen => {
+            send(Msg::ReleaseAll);
+            clear_router();
+            super::toggle_fullscreen();
+        }
+        Action::Release => release(),
+        Action::Sas => send_sas(),
+        Action::Quit => disconnect(),
+    }
 }
 
 #[cfg(test)]

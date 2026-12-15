@@ -172,6 +172,14 @@ impl Shared {
         }
     }
 
+    /// Local UI preference only; never announces a relay or changes host state.
+    #[cfg(all(windows, win_mac_desktop))]
+    pub(super) fn set_hotkeys(&self, keys: crate::hotkeys::Hotkeys) -> Result<String> {
+        let mut st = self.st.lock().unwrap();
+        st.settings.save_hotkeys(&store::settings_path(&self.opts.key), keys)?;
+        Ok(st.settings.hotkeys.ipc_fields())
+    }
+
     /// Settings changed in `st` (the relays were `before`): saved, every
     /// device hears of it, and the endpoint uses the relays now in them.
     /// Another relay in use voids the connection codes not used yet: they

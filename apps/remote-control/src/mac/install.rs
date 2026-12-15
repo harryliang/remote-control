@@ -25,18 +25,6 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-#[allow(dead_code)]
-pub fn should_self_heal_service_exe(_live: &Path, _configured: &Path) -> bool {
-    false
-}
-
-#[allow(dead_code)]
-pub fn update_service_exe(_exe: &Path, _user_key: &Path) -> Result<()> {
-    Ok(())
-}
-
-pub fn kill_helpers_for(_exe: &Path) {}
-
 /// No service on the Mac.
 pub fn service_running() -> Option<bool> {
     None

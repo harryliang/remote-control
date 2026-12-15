@@ -6,44 +6,27 @@ exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-only"
-version = "1.3.2"
+version = "1.3.3"
 publish = false
 
 [profile.release]
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
 
 # Optimize third-party dependencies for binary size while keeping our own
-# capture / encode / render / transport crates at opt-level = 3.
+# per-frame / per-packet hot paths at opt-level = 3.
 [profile.release.package."*"]
-opt-level = "s"
-
-[profile.release.package.remote-control]
-opt-level = 3
+opt-level = "z"
 
 [profile.release.package.rc-stream]
-opt-level = 3
-
-[profile.release.package.rc-proto]
 opt-level = 3
 
 [profile.release.package.rc-audio]
 opt-level = 3
 
-[profile.release.package.rc-net]
-opt-level = 3
-
-[profile.release.package.rc-ident]
-opt-level = 3
-
-# Third-party crates on the per-packet / per-frame path: QUIC and socket, relay framing, FEC, Opus.
-[profile.release.package.iroh]
-opt-level = 3
-
-[profile.release.package.iroh-relay]
-opt-level = 3
-
+# Third-party crates on the per-packet / per-frame path: QUIC, FEC, Opus.
 [profile.release.package.noq-proto]
 opt-level = 3
 
@@ -88,15 +71,6 @@ opt-level = 3
 opt-level = "s"
 
 [profile.android-dist.package.rc-audio]
-opt-level = 3
-
-[profile.android-dist.package.rc-net]
-opt-level = 3
-
-[profile.android-dist.package.iroh]
-opt-level = 3
-
-[profile.android-dist.package.iroh-relay]
 opt-level = 3
 
 [profile.android-dist.package.noq-proto]

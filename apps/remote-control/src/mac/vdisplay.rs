@@ -284,8 +284,6 @@ impl VirtualDisplayManager {
 
     pub fn set_on_change(&self, _cb: Arc<dyn Fn() + Send + Sync>) {}
 
-    pub fn set_reconcile_guard(&self, _guard: Arc<dyn Fn() -> bool + Send + Sync>) {}
-
     pub fn reconcile_displays(&self) -> Result<ReconcileReport> {
         Ok(ReconcileReport::default())
     }
@@ -335,17 +333,9 @@ impl VirtualDisplayManager {
         Err(unsupported())
     }
 
-    pub fn close_by_id(&self, _id: &str) -> Result<VirtualDisplayInfo> {
-        Err(unsupported())
-    }
-
     pub fn on_peer_connected(&self, _peer_id: &str) {}
 
     pub fn on_peer_disconnected(&self, _peer_id: &str, _protected: &[String]) {}
-
-    pub fn remove_auto_displays(&self) -> usize {
-        0
-    }
 
     pub fn close_all(&self, _clear_persistent_config: bool) {}
 

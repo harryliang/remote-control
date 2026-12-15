@@ -66,14 +66,11 @@ pub type CFStringRef = *const c_void;
 pub type CFDictionaryRef = *const c_void;
 pub type CFArrayRef = *const c_void;
 pub type CGDisplayModeRef = *const c_void;
-pub type CGColorSpaceRef = *const c_void;
-pub type CGImageRef = *const c_void;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     pub fn CGMainDisplayID() -> CGDirectDisplayID;
     pub fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
-    pub fn CGGetOnlineDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
     pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     pub fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     pub fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
@@ -85,8 +82,6 @@ unsafe extern "C" {
     pub fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
     pub fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
     pub fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
-    pub fn CGDisplayModeGetWidth(mode: CGDisplayModeRef) -> usize;
-    pub fn CGDisplayModeGetHeight(mode: CGDisplayModeRef) -> usize;
     pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
     pub fn CGDisplayVendorNumber(display: CGDirectDisplayID) -> u32;
     pub fn CGDisplayModelNumber(display: CGDirectDisplayID) -> u32;
@@ -94,7 +89,6 @@ unsafe extern "C" {
     pub fn CGPreflightScreenCaptureAccess() -> bool;
     pub fn CGRequestScreenCaptureAccess() -> bool;
     pub fn CGPreflightPostEventAccess() -> bool;
-    pub fn CGPreflightListenEventAccess() -> bool;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]

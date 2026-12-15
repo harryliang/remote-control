@@ -9,7 +9,8 @@ use windows::{
     Win32::{
         Devices::Display::{
             DISPLAYCONFIG_MODE_INFO,
-            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+            DISPLAYCONFIG_PATH_INFO,
             QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
             QDC_VIRTUAL_MODE_AWARE, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
             SDC_USE_SUPPLIED_DISPLAY_CONFIG, SET_DISPLAY_CONFIG_FLAGS,
@@ -131,6 +132,12 @@ pub(super) fn path_key(p: &DISPLAYCONFIG_PATH_INFO) -> TargetKey {
     TargetKey::from_parts(p.targetInfo.adapterId, p.targetInfo.id)
 }
 
+fn retain_output(path: &DISPLAYCONFIG_PATH_INFO, managed: bool, private: bool) -> bool {
+    managed || (!private
+        && path.targetInfo.outputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+        && !crate::privacy::is_headless_placeholder_path(path))
+}
+
 // Unplugging an *active* indirect monitor can make Windows recall a different saved
 // monitor combination. Remove it from the current topology before the driver unplug.
 // Never apply an empty topology, activate the global Extend preset, or save a preference.
@@ -163,7 +170,7 @@ impl CloseLayout {
             .filter_map(|p| {
                 let key = path_key(p);
                 let managed = owned(key);
-                (managed || !crate::privacy::is_headless_placeholder_path(p))
+                retain_output(p, managed, private)
                     .then_some(RetainedOutput { key, managed })
             })
             .collect();
@@ -174,7 +181,7 @@ impl CloseLayout {
         for p in all {
             let k = path_key(p);
             if (!active(p) || private)
-                && p.targetInfo.targetAvailable.as_bool()
+                && !crate::privacy::is_headless_placeholder_path(p)
                 && k != target
                 && !owned(k)
                 && !keep.iter().any(|q| path_key(q) == k)
@@ -315,7 +322,7 @@ pub(super) fn snapshot_active_displays(
             .any(|v| TargetKey::from_parts(v.adapter_luid, v.target_id) == key);
         // A lost privacy target can temporarily expose a physical fallback. Let
         // self-heal recreate the private screen, but never sponsor the fallback.
-        if managed || (!private && !crate::privacy::is_headless_placeholder_path(p)) {
+        if retain_output(p, managed, private) {
             retained.push(RetainedOutput { key, managed });
         }
     }
@@ -333,6 +340,60 @@ pub(super) fn snapshot_active_displays(
         })
         .collect();
     Ok((before, retained))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+    };
+
+    #[test]
+    fn unmanaged_virtual_output_is_not_a_retention_anchor() {
+        let mut path = DISPLAYCONFIG_PATH_INFO::default();
+        path.targetInfo.targetAvailable = true.into();
+        path.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+        assert!(!retain_output(&path, false, false));
+        assert!(retain_output(&path, true, false));
+        assert!(retain_output(&path, true, true));
+        for technology in [
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+        ] {
+            path.targetInfo.outputTechnology = technology;
+            assert!(retain_output(&path, false, false));
+            assert!(!retain_output(&path, false, true));
+        }
+    }
+
+    #[test]
+    fn close_layout_excludes_forced_availability_from_dormant() {
+        let path = |id, flags, status_flags| {
+            let mut p = DISPLAYCONFIG_PATH_INFO::default();
+            p.targetInfo.id = id;
+            p.targetInfo.targetAvailable = true.into();
+            p.targetInfo.statusFlags = status_flags;
+            p.flags = flags;
+            p
+        };
+        let target = path(1, DISPLAYCONFIG_PATH_ACTIVE, 0);
+        let mut unknown_virtual = path(3, DISPLAYCONFIG_PATH_ACTIVE, 0);
+        unknown_virtual.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+        assert!(CloseLayout::plan(&[target, unknown_virtual], path_key(&target), &[], false).is_none());
+
+        let dormant = path(4, 0, 0);
+        let all = [
+            target, path(2, DISPLAYCONFIG_PATH_ACTIVE, 0), unknown_virtual, dormant,
+            path(5, 0, 4), path(6, 0, 8), path(7, 0, 16),
+        ];
+        let (layout, _) = CloseLayout::plan(&all, path_key(&target), &[], false).unwrap();
+        assert_eq!(layout.retained.len(), 1);
+        assert_eq!(layout.retained[0].key, path_key(&all[1]));
+        assert_eq!(layout.dormant, vec![path_key(&dormant)]);
+    }
 }
 
 // Success means Windows accepted the request, not that the target actually extended.

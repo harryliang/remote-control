@@ -17,10 +17,10 @@ use crate::{proto::Msg, theme};
 
 use super::{
     HAS_FRAME, PICTURE, RESIZE_WAKE, STATE, WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE,
-    WM_APP_LOCK_KEYS, WM_APP_POINT, WM_APP_RELEASE, active, bump_gamepad_resync, button, captured,
+    WM_APP_LOCK_KEYS, WM_APP_POINT, active, bump_gamepad_resync, button, captured,
     caption_px, clear_built_cursors, clear_router, clear_window_props, deactivate, fullscreen, game_mouse,
     hand_pointer_in, handle_app_cursor, install_hook, key, lock_keys_pending, mouse_down_outside_picture,
-    mouse_move, picture, place_picture, refresh_cursor, release, release_mouse_capture,
+    mouse_move, picture, place_picture, refresh_cursor, release_mouse_capture,
     release_on_focus_loss, releasing_capture, remove_hook, save_current_window_pref, send, set_cursor,
     set_focused, should_release_mouse_capture, sync_lock_keys, toggle_fullscreen_on_ui,
 };
@@ -350,9 +350,12 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
             if crate::toolbar::wants_keyboard() {
-                crate::toolbar::on_key(wparam.0 as u32);
+                if pressed {
+                    crate::toolbar::on_key(wparam.0 as u32);
+                }
                 return LRESULT(0);
             }
             if crate::toolbar::has_popup() {
@@ -363,12 +366,15 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                 }
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
-            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if !key(wparam, lparam, pressed) {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
                 deactivate();
             } else {
+                super::refresh_boss_available();
                 set_focused(true);
                 refresh_cursor(picture());
             }
@@ -401,12 +407,33 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                 super::pick_monitor(key);
             }
         }
-        WM_APP_RELEASE => release(),
         WM_APP_POINT => {
             hand_pointer_in(wparam.0 as u32 as i32, lparam.0 as i32);
             return LRESULT(0);
         }
-        WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
+        WM_APP_FULLSCREEN if !super::boss_hidden() => toggle_fullscreen_on_ui(hwnd),
+        super::WM_APP_SESSION_SHORTCUT => {
+            if let Some(&action) = crate::hotkeys::Action::ALL.get(wparam.0) {
+                super::input::run_shortcut(action);
+            }
+        }
+        m if m != 0 && m == super::hotkey_win::wm_reload_hotkeys() => {
+            if super::PROFILE_HASH.get().copied() == Some(lparam.0 as usize) {
+                super::reload_hotkeys();
+            }
+        }
+        m if m != 0 && m == super::hotkey_win::wm_boss_set() => {
+            if super::PROFILE_HASH.get().copied() == Some(lparam.0 as usize) && wparam.0 <= 1 {
+                super::refresh_boss_available();
+                super::sync_boss_window(hwnd, wparam.0 != 0);
+            }
+        }
+        WM_WINDOWPOSCHANGING if super::boss_hidden() => unsafe {
+            if let Some(pos) = (lparam.0 as *mut WINDOWPOS).as_mut() {
+                pos.flags &= !SWP_SHOWWINDOW;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
         WM_SIZE => {
             game_mouse::stop("window size");
             if wparam.0 == SIZE_MINIMIZED as usize {
@@ -468,6 +495,8 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             game_mouse::reset("window closed");
             set_focused(false);
             save_current_window_pref(hwnd);
+            super::set_boss_window_prop(hwnd, false);
+            super::hotkey_win::clear_window_profile(hwnd);
             clear_window_props(hwnd);
             remove_hook();
             *RESIZE_WAKE.lock().unwrap() = None;

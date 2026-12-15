@@ -1,5 +1,205 @@
 use super::*;
 
+#[cfg(windows)]
+impl App {
+    pub(super) fn cancel_hotkey_recording(&mut self) {
+        if self.recording.take().is_some() {
+            host::record_hotkey(false);
+            if let Some(keys) = self.hotkeys
+                && let Err(e) = super::super::tray::set_boss_key(keys.get(crate::hotkeys::Action::Boss))
+            {
+                self.toast(Tone::Err, format!("{e:#}"));
+            }
+        }
+    }
+
+    fn hotkey_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::hotkeys::{Action, Hotkey, Hotkeys};
+        ui.add_space(22.0);
+        set_head(ui, tr("快捷键", "Keyboard shortcuts"), None);
+        if self.hotkeys.is_none()
+            && (!self.hotkeys_load_failed || ui.button(tr("重新读取快捷键", "Retry loading shortcuts")).clicked())
+        {
+            match self.b.hotkeys() {
+                Ok(keys) => self.hotkeys = Some(keys),
+                Err(e) => {
+                    self.hotkeys_load_failed = true;
+                    self.toast(Tone::Err, format!("{e:#}"));
+                }
+            }
+        }
+        let Some(keys) = self.hotkeys else { return };
+        let mut update = None;
+        if let Some(action) = self.recording
+            && let Some((vk, mods)) = host::recorded_hotkey()
+        {
+            if (vk, mods) == (0x1b, 0) {
+                self.cancel_hotkey_recording();
+            } else if mods == 0 && matches!(vk, 0x08 | 0x2e) {
+                update = Some(keys.with(action, None).expect("disabling cannot create a conflict"));
+            } else {
+                match Hotkey::from_vk(vk, mods).and_then(|key| keys.with(action, Some(key))) {
+                    Ok(next) => update = Some(next),
+                    Err(e) => self.toast(Tone::Err, e.to_owned()),
+                }
+            }
+        }
+        let boss_summary = keys.get(Action::Boss).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.to_string());
+        let fs_summary = keys.get(Action::Fullscreen).map_or_else(|| tr("已禁用", "Off").to_owned(), |h| h.to_string());
+        let summary = if is_en() {
+            format!("Boss {boss_summary} · Fullscreen {fs_summary}")
+        } else {
+            format!("老板键 {boss_summary} · 全屏 {fs_summary}")
+        };
+        let open = self.hotkeys_open;
+        let current_rec = self.recording;
+        let mut toggle_open = false;
+        let mut start_record: Option<Action> = None;
+        let mut cancel_record = false;
+        group(ui, |ui| {
+            let c = pal();
+            Item::new(Lead::Icon(ic::KEYBOARD), tr("本地快捷键", "Local shortcuts"))
+                .desc(&summary)
+                .first(true)
+                .right_width(120.0)
+                .show(ui, |ui| {
+                    let open_lbl = tr("自定义", "Customize");
+                    let close_lbl = tr("收起", "Hide");
+                    let toggle_min_w = {
+                        let w1 = ui.painter().layout_no_wrap(open_lbl.into(), font(12.0), Color32::PLACEHOLDER).size().x;
+                        let w2 = ui.painter().layout_no_wrap(close_lbl.into(), font(12.0), Color32::PLACEHOLDER).size().x;
+                        w1.max(w2) + 36.0
+                    };
+                    let (toggle_label, toggle_icon) = if open {
+                        (close_lbl, ic::CHEVRON_UP)
+                    } else {
+                        (open_lbl, ic::CHEVRON_DOWN)
+                    };
+                    if Btn::new(toggle_label).trail_icon(toggle_icon).min_width(toggle_min_w).height(28.0).show(ui).clicked() {
+                        toggle_open = true;
+                    }
+                });
+            reveal(ui, Id::new("hotkeys-drawer"), open, 0.0, |ui| {
+                let top = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, c.sep));
+                Frame::NONE.inner_margin(Margin { left: 48, right: 20, top: 6, bottom: 10 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (i, action) in Action::ALL.into_iter().enumerate() {
+                        let label = match action {
+                            Action::Boss => tr("老板键（全局）", "Boss mode (global)"),
+                            Action::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
+                            Action::Release => tr("释放键鼠焦点", "Release input"),
+                            Action::Sas => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+                            Action::Quit => tr("退出远程会话", "Quit session"),
+                        };
+                        let binding = keys.get(action);
+                        let recording = current_rec == Some(action);
+                        let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                        if i > 0 {
+                            ui.painter().hline(row_rect.x_range(), row_rect.top(), Stroke::new(1.0, c.sep));
+                        }
+                        ui.painter().text(
+                            row_rect.left_center(),
+                            Align2::LEFT_CENTER,
+                            label,
+                            font(13.0),
+                            c.text,
+                        );
+                        ui.scope_builder(
+                            UiBuilder::new().max_rect(row_rect).layout(Layout::right_to_left(Align::Center)),
+                            |ui| {
+                                if recording {
+                                    if Btn::new(tr("按下组合键…", "Press shortcut…"))
+                                        .look(Look::Primary)
+                                        .height(26.0)
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        cancel_record = true;
+                                    }
+                                } else {
+                                    let text = binding.map_or_else(
+                                        || tr("未设置", "Disabled").to_owned(),
+                                        |h| h.to_string(),
+                                    );
+                                    let btn = if binding.is_some() {
+                                        Btn::new(&text)
+                                    } else {
+                                        Btn::new(&text).look(Look::Ghost)
+                                    };
+                                    if btn.height(26.0).show(ui).clicked() {
+                                        start_record = Some(action);
+                                    }
+                                }
+                            },
+                        );
+                    }
+                    ui.add_space(6.0);
+                    let (foot_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                    let hint = if current_rec.is_some() {
+                        tr("按组合键保存 · Backspace 禁用 · Esc 取消", "Press keys to save · Backspace disables · Esc cancels")
+                    } else {
+                        tr("点击按键修改 · 录键时按 Backspace 可禁用", "Click a key to change · Backspace disables while recording")
+                    };
+                    ui.painter().text(foot_rect.left_center(), Align2::LEFT_CENTER, hint, font(11.5), c.text2);
+                    if !keys.is_default() {
+                        ui.scope_builder(
+                            UiBuilder::new().max_rect(foot_rect).layout(Layout::right_to_left(Align::Center)),
+                            |ui| {
+                                if Btn::new(tr("恢复默认", "Reset defaults"))
+                                    .look(Look::Ghost)
+                                    .height(26.0)
+                                    .enabled(current_rec.is_none())
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    update = Some(Hotkeys::default());
+                                }
+                            },
+                        );
+                    }
+                });
+            });
+        });
+        if toggle_open {
+            self.hotkeys_open = !self.hotkeys_open;
+            if !self.hotkeys_open {
+                self.cancel_hotkey_recording();
+            }
+        }
+        if cancel_record {
+            self.cancel_hotkey_recording();
+        } else if let Some(action) = start_record {
+            if self.recording.is_some() {
+                self.recording = Some(action);
+            } else {
+                match super::super::tray::set_boss_key(None) {
+                    Ok(()) => {
+                        self.recording = Some(action);
+                        host::record_hotkey(true);
+                    }
+                    Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+                }
+            }
+        }
+        if let Some(next) = update {
+            let was_recording = self.recording.take().is_some();
+            if was_recording { host::record_hotkey(false); }
+            match self.b.set_hotkeys(keys, next) {
+                Ok(()) => self.hotkeys = Some(next),
+                Err(e) => {
+                    self.toast(Tone::Err, format!("{e:#}"));
+                    if was_recording
+                        && let Err(e) = super::super::tray::set_boss_key(keys.get(Action::Boss))
+                    {
+                        self.toast(Tone::Err, format!("{e:#}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl App {
     pub(super) fn settings(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         // The page spaces its parts itself (the demo's margins); put back at the end.
@@ -206,6 +406,8 @@ impl App {
                     });
             });
         }
+        #[cfg(windows)]
+        if !backend::PREVIEW { self.hotkey_settings(ui); }
         ui.add_space(22.0);
         set_head(ui, tr("网络与发现", "Network & Discovery"), None);
         let net_hi = self.settings_highlight(ui.ctx(), SettingsTarget::NetCheck);

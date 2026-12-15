@@ -99,7 +99,6 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             *sh.last_picture.lock().unwrap() = last_shown;
             drop(rs);
             super::note_first_present(true, &sh.first_present, || {
-                crate::window::mark_frame_shown();
                 log!("first picture shown");
             });
         }

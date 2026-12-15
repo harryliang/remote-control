@@ -1045,6 +1045,36 @@ impl Backend {
         self.refresh();
     }
 
+    #[cfg(windows)]
+    pub(super) fn hotkeys(&self) -> Result<crate::hotkeys::Hotkeys> {
+        let fields = self.sh.request("hotkeys")?;
+        crate::hotkeys::Hotkeys::parse_fields(&fields.split('\t').collect::<Vec<_>>())
+            .map_err(|e| anyhow!(e))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set_hotkeys(&self, old: crate::hotkeys::Hotkeys, next: crate::hotkeys::Hotkeys) -> Result<()> {
+        use crate::hotkeys::{Action, win};
+        super::tray::set_boss_key(next.get(Action::Boss))?;
+        if let Err(e) = self.sh.request(&format!("set-hotkeys\t{}", next.ipc_fields())) {
+            if let Err(rollback) = super::tray::set_boss_key(old.get(Action::Boss)) {
+                return Err(e.context(format!("could not restore previous global shortcut: {rollback}")));
+            }
+            return Err(e);
+        }
+        let hash = win::profile_hash(&self.sh.key);
+        let msg = win::wm_reload_hotkeys();
+        if msg != 0 {
+            use windows::Win32::{Foundation::{LPARAM, WPARAM}, UI::WindowsAndMessaging::PostMessageW};
+            for hwnd in win::enum_session_windows(hash) {
+                if let Err(e) = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(hash as isize)) } {
+                    log!("lobby: shortcut reload notification failed: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn ensure_controller_current(&self) -> Result<()> {
         self.sh.rt.block_on(crate::update::ensure_controller_current())
     }

@@ -284,7 +284,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         let mut dial = std::pin::pin!(async {
             if blocked {
                 tokio::time::sleep(CONNECT_WAIT).await;
-                net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false }
+                net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false, funnel: Default::default() }
             } else {
                 let ep = sh.ep();
                 net::connect_with_fallback(&ep, id, &addrs, &relays, &lan_fallback, meet::ALPN, CONNECT_WAIT, || None).await
@@ -522,7 +522,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                     let (k, addr, rtt) = net::selected_path(conn);
                     log!("met {} ({name}) via {} {addr}, {rtt:.0} ms", id.fmt_short(), net::path_label(k));
                     if rtt > 240.0 {
-                        spawn_rtt_settle(conn.clone());
+                        tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                     }
                 }
                 sh.changed();
@@ -582,7 +582,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                     let (kind, rtt) = net::selected_path_kind_rtt(conn);
                     if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                         last_settle = Instant::now();
-                        spawn_rtt_settle(conn.clone());
+                        tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                     }
                     let mut st = sh.st.lock().unwrap();
                     if !sh.wanted(&st, &id) {
@@ -670,32 +670,6 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
 fn departed(conn: &Connection) -> bool {
     matches!(conn.close_reason(), Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
         if c.error_code.into_inner() == u64::from(net::CLOSE_STOPPED) || &c.reason[..] == b"forgotten")
-}
-
-/// Sends a short burst of 1-byte QUIC datagrams on a meet connection when RTT is
-/// elevated, so `noq`'s RFC 6298 smoothed RTT decays within ~1.5 s instead of ~25 s.
-fn spawn_rtt_settle(conn: Connection) {
-    tokio::spawn(async move {
-        let (_, start_rtt) = net::selected_path_kind_rtt(&conn);
-        for step in 0..16u8 {
-            if conn.close_reason().is_some() {
-                break;
-            }
-            if conn.send_datagram(bytes::Bytes::from_static(&[0])).is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            let _ = conn.send_datagram(bytes::Bytes::from_static(&[0]));
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let (_, rtt) = net::selected_path_kind_rtt(&conn);
-            if step >= 4 && rtt > 0.0 && rtt <= 240.0 {
-                break;
-            }
-            if step >= 8 && start_rtt > 0.0 && rtt >= start_rtt * 0.85 {
-                break;
-            }
-        }
-    });
 }
 
 async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
@@ -850,7 +824,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                         if rtt > 240.0 && !initial_checked {
                             initial_checked = true;
                             last_settle = Instant::now();
-                            spawn_rtt_settle(conn.clone());
+                            tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                         }
                     }
                 }
@@ -858,7 +832,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                     let (kind, rtt) = net::selected_path_kind_rtt(&conn);
                     if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                         last_settle = Instant::now();
-                        spawn_rtt_settle(conn.clone());
+                        tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                     }
                     sh.path_status(&mut st, &from);
                     let peer_has_self_hosted = st

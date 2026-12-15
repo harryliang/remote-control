@@ -1101,6 +1101,14 @@ fn draw_tab_window(tab_hwnd: HWND, tab: &TabPlan) {
 }
 
 pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
+    if crate::window::boss_hidden() {
+        if let Some((pop, tip, tab)) = with(|s| (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd)) {
+            for w in [hwnd, pop, tip, tab] {
+                show(w, false);
+            }
+        }
+        return;
+    }
     let Some(plan) = with(plan_sync).flatten() else {
         return;
     };

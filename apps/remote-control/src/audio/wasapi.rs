@@ -207,10 +207,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
     }
 }
 
-/// Opens a Windows 10 2004+ / Windows 11 Process Loopback client that captures all
-/// application audio except our own process tree, bypassing endpoint-level speaker APOs
-/// (Huawei Histen, Dolby, Nahimic, Waves, etc.).
-fn open_process_loopback(target_rate: u32) -> Result<(IAudioClient, PcmFormat, usize)> {
+/// Activates a process loopback client that excludes our own process tree.
+fn activate_process_loopback() -> Result<IAudioClient> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -252,23 +250,37 @@ fn open_process_loopback(target_rate: u32) -> Result<(IAudioClient, PcmFormat, u
     }
     .context("ActivateAudioInterfaceAsync process loopback")?;
 
-    let audio_client = rx
-        .recv_timeout(Duration::from_secs(2))
+    rx.recv_timeout(Duration::from_secs(2))
         .context("process loopback activation timed out")?
-        .context("process loopback activation failed")?;
+        .context("process loopback activation failed")
+}
 
-    let wfx = stereo_f32_wfx(target_rate);
+fn open_process_loopback(target_rate: u32) -> Result<(IAudioClient, PcmFormat, usize)> {
     let auto_flags =
         AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    let init_ok = unsafe {
-        audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, auto_flags, 1_000_000, 0, &wfx, None)
-    }
-    .or_else(|_| unsafe {
-        audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000, 0, &wfx, None)
-    });
-    init_ok.context("IAudioClient::Initialize process loopback")?;
+    let mut rate = target_rate;
+    let mut flags = auto_flags;
+    loop {
+        // Even a failed Initialize can leave the client unusable for a second attempt.
+        let audio_client = activate_process_loopback()?;
+        let wfx = stereo_f32_wfx(rate);
+        let Err(e) = (unsafe {
+            audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &wfx, None)
+        }) else {
+            return Ok((audio_client, PcmFormat { rate, channels: 2, sample: SampleFmt::F32 }, 8));
+        };
 
-    Ok((audio_client, PcmFormat { rate: target_rate, channels: 2, sample: SampleFmt::F32 }, 8))
+        if flags == auto_flags {
+            log!("audio capture: Initialize at {rate} Hz failed ({e}); retrying without auto conversion");
+            flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
+        } else if rate != SAMPLE_RATE {
+            log!("audio capture: Initialize at {rate} Hz failed ({e}); retrying at {SAMPLE_RATE} Hz");
+            rate = SAMPLE_RATE;
+            flags = auto_flags;
+        } else {
+            return Err(e).context("IAudioClient::Initialize process loopback at 48 kHz");
+        }
+    }
 }
 
 fn open_endpoint_loopback(
@@ -528,24 +540,10 @@ impl CaptureLoop {
 
             let (audio_client, fmt, block_align, using_process_loopback) =
                 match open_process_loopback(target_rate) {
-                    Ok((ac, fmt, align)) => {
-                        log!(
-                            "audio capture: process loopback {} Hz, {} ch ({})",
-                            fmt.rate,
-                            fmt.channels,
-                            if cur_lossless { "lossless PCM24" } else { "Opus" }
-                        );
-                        (ac, fmt, align, true)
-                    }
+                    Ok((ac, fmt, align)) => (ac, fmt, align, true),
                     Err(e) => {
-                        log!("audio capture: process loopback unavailable ({e:#}); using endpoint loopback");
+                        log!("audio capture: process loopback unavailable ({e:#}); trying endpoint loopback");
                         let (ac, fmt, align, _) = open_endpoint_loopback(&enumerator, target_rate)?;
-                        log!(
-                            "audio capture: endpoint loopback {} Hz, {} ch ({:?})",
-                            fmt.rate,
-                            fmt.channels,
-                            fmt.sample
-                        );
                         (ac, fmt, align, false)
                     }
                 };
@@ -553,6 +551,21 @@ impl CaptureLoop {
             let cap_client: IAudioCaptureClient =
                 unsafe { audio_client.GetService() }.context("GetService IAudioCaptureClient")?;
             unsafe { audio_client.Start() }.context("IAudioClient::Start loopback")?;
+            if using_process_loopback {
+                log!(
+                    "audio capture: process loopback {} Hz, {} ch ({})",
+                    fmt.rate,
+                    fmt.channels,
+                    if cur_lossless { "lossless PCM24" } else { "Opus" }
+                );
+            } else {
+                log!(
+                    "audio capture: endpoint loopback {} Hz, {} ch ({:?})",
+                    fmt.rate,
+                    fmt.channels,
+                    fmt.sample
+                );
+            }
 
             let mut last_ch = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
             let mut last_dev_check = Instant::now();
@@ -935,7 +948,7 @@ impl Player {
             super::config::set_active_rate_hz(active_rate);
             let buffer_frames = unsafe { audio_client.GetBufferSize() }?;
             let render_client: IAudioRenderClient = unsafe { audio_client.GetService() }?;
-            let mut stream_running = if super::config::viewer_enabled() {
+            let mut stream_running = if super::config::playback_enabled() {
                 unsafe { audio_client.Start() }?;
                 true
             } else {
@@ -973,7 +986,7 @@ impl Player {
                     resampler.reset();
                 }
 
-                if !super::config::viewer_enabled() {
+                if !super::config::playback_enabled() {
                     if !drain_rx(rx) {
                         if stream_running {
                             let _ = unsafe { audio_client.Stop() };
@@ -1026,7 +1039,7 @@ impl Player {
                             let Some(pkts) = parse_incoming_pkts(d) else {
                                 continue;
                             };
-                            if !super::config::viewer_enabled() {
+                            if !super::config::playback_enabled() {
                                 continue;
                             }
                             if pcm_queue.is_empty()
@@ -1143,7 +1156,7 @@ impl Player {
                 };
 
                 let now = Instant::now();
-                let enabled = super::config::viewer_enabled();
+                let enabled = super::config::playback_enabled();
                 let mut target_wasapi_frames = 0usize;
                 if !enabled {
                     timer_guard = None;
@@ -1419,6 +1432,17 @@ mod tests {
         assert_eq!(effective_lossless_rate(44_100, 48_000), 44_100);
         assert_eq!(effective_lossless_rate(88_200, 48_000), 48_000);
         assert_eq!(effective_lossless_rate(96_000, 0), 96_000);
+    }
+
+    #[test]
+    fn process_loopback_retries_invalid_format_at_48khz() {
+        let _com = ComGuard::init().unwrap();
+        // Force WASAPI to reject the requested format regardless of the default device's rate.
+        let (_ac, fmt, align) = open_process_loopback(0).unwrap();
+        assert_eq!((fmt.rate, fmt.channels, align), (SAMPLE_RATE, 2, 8));
+        let mut pcm = Vec::new();
+        DownmixResampler::new().process_raw(&[0; 480 * 8], fmt, 44_100, 2, &mut pcm);
+        assert_eq!(pcm.len(), 441 * 2);
     }
 
     #[test]

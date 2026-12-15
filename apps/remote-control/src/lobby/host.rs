@@ -26,8 +26,9 @@ use egui::{Color32, TextureFilter, TextureId, TextureOptions, TextureWrapMode, V
 use egui_winit::winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{DeviceEvent, DeviceId, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     window::{Theme, Window, WindowId},
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -69,7 +70,7 @@ use windows::{
         },
         UI::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
-            Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::{GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
             WindowsAndMessaging::{
                 CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
                 GetClientRect, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HTCAPTION, HTCLIENT,
@@ -81,7 +82,7 @@ use windows::{
                 WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
                 WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
                 WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE,
-                WM_STYLECHANGING, WM_SYSCOMMAND, WNDPROC, WS_SYSMENU,
+                WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_STYLECHANGING, WM_SYSCOMMAND, WNDPROC, WS_SYSMENU,
             },
         },
     },
@@ -120,6 +121,7 @@ pub trait LobbyApp {
     fn ui(&mut self, ui: &mut egui::Ui);
     fn on_close(&mut self, ctx: &egui::Context);
     fn on_exit(&mut self);
+    fn on_focus_lost(&mut self);
 }
 
 pub struct Config {
@@ -346,7 +348,58 @@ fn system_menu(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+thread_local! {
+    static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORDED: std::cell::Cell<Option<(u8, u8)>> = const { std::cell::Cell::new(None) };
+    static CONSUMED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn record_hotkey(enabled: bool) {
+    RECORDING.set(enabled);
+    RECORDED.set(None);
+    if !enabled {
+        CONSUMED.set(None);
+    }
+}
+
+pub(super) fn recorded_hotkey() -> Option<(u8, u8)> {
+    RECORDED.take()
+}
+
 unsafe extern "system" fn no_erase_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if RECORDING.get()
+        && matches!(
+            msg,
+            windows::Win32::UI::WindowsAndMessaging::WM_CHAR
+                | windows::Win32::UI::WindowsAndMessaging::WM_SYSCHAR
+        )
+    {
+        return LRESULT(0);
+    }
+    if matches!(msg, WM_KEYUP | WM_SYSKEYUP) && CONSUMED.get() == Some(wparam.0) {
+        CONSUMED.set(None);
+        return LRESULT(0);
+    }
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        if CONSUMED.get() == Some(wparam.0) {
+            return LRESULT(0);
+        }
+        if RECORDING.get() && !matches!(wparam.0, 0x10..=0x12 | 0x5b | 0x5c | 0xa0..=0xa5)
+            && let Ok(vk) = u8::try_from(wparam.0)
+        {
+            if lparam.0 & (1 << 30) == 0 && RECORDED.get().is_none() {
+                use crate::hotkeys::{ALT, CTRL, SHIFT, WIN};
+                let mut mods = 0;
+                for (v, bit) in [(0x10, SHIFT), (0x11, CTRL), (0x12, ALT), (0x5b, WIN), (0x5c, WIN)] {
+                    if unsafe { GetKeyState(v) } < 0 { mods |= bit; }
+                }
+                RECORDED.set(Some((vk, mods)));
+                CONSUMED.set(Some(wparam.0));
+                unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+            }
+            return LRESULT(0);
+        }
+    }
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
@@ -1622,6 +1675,19 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
     }
 
+    fn paste_text(&mut self) {
+        let contents = match crate::clipboard::get_text(self.hwnd) {
+            Ok(contents) => contents,
+            Err(err) => {
+                crate::log!("lobby clipboard paste: {err:#}");
+                return;
+            }
+        };
+        if let Some(contents) = contents.filter(|text| !text.is_empty()) {
+            self.egui_state.egui_input_mut().events.push(egui::Event::Paste(contents.replace("\r\n", "\n")));
+        }
+    }
+
     fn paint(&mut self, event_loop: &ActiveEventLoop, in_resize: bool) {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -1638,8 +1704,26 @@ impl<A: LobbyApp> ActiveHost<A> {
         raw_input.viewports.insert(ViewportId::ROOT, self.viewport_info.clone());
 
         let app = &mut self.app;
-        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             app.ui(ui);
+        });
+
+        full_output.platform_output.commands.retain_mut(|command| match command {
+            egui::OutputCommand::CopyText(text) => {
+                if let Err(err) = crate::clipboard::set_text(self.hwnd, std::mem::take(text)) {
+                    crate::log!("lobby clipboard copy: {err:#}");
+                }
+                false
+            }
+            egui::OutputCommand::OpenUrl(open) => {
+                if (open.url.starts_with("http://") || open.url.starts_with("https://"))
+                    && let Err(err) = crate::doctor::open_shell_target(&open.url)
+                {
+                    crate::log!("lobby open link: {err:#}");
+                }
+                false
+            }
+            egui::OutputCommand::CopyImage(_) => true,
         });
 
         self.egui_state
@@ -1665,14 +1749,7 @@ impl<A: LobbyApp> ActiveHost<A> {
                 egui_winit::ActionRequested::Copy => {
                     self.egui_state.egui_input_mut().events.push(egui::Event::Copy);
                 }
-                egui_winit::ActionRequested::Paste => {
-                    if let Some(contents) = self.egui_state.clipboard_text() {
-                        let contents = contents.replace("\r\n", "\n");
-                        if !contents.is_empty() {
-                            self.egui_state.egui_input_mut().events.push(egui::Event::Paste(contents));
-                        }
-                    }
-                }
+                egui_winit::ActionRequested::Paste => self.paste_text(),
                 egui_winit::ActionRequested::Screenshot(_) => {}
             }
         }
@@ -1856,6 +1933,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             }
             WindowEvent::Focused(focused) => {
                 host.window_focused = focused;
+                if !focused { host.app.on_focus_lost(); }
                 host.bg_last_step = Instant::now();
                 let bg = host.app.bg_ambient();
                 host.update_bg_schedule(&bg);
@@ -1874,6 +1952,26 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             }
             other => {
                 let resp = host.egui_state.on_window_event(&host.window, &other);
+                if let WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = &other
+                    && key.state == ElementState::Pressed
+                {
+                    let modifiers = host.egui_state.egui_input().modifiers;
+                    let paste = match &key.logical_key {
+                        Key::Named(NamedKey::Paste) => true,
+                        Key::Named(NamedKey::Insert) => modifiers.shift && !modifiers.command && !modifiers.ctrl,
+                        logical => modifiers.command && match logical {
+                            Key::Character(text) => egui::Key::from_name(text).map_or(
+                                key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
+                                |key| key == egui::Key::V,
+                            ),
+                            Key::Unidentified(_) | Key::Dead(_) => key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
+                            _ => false,
+                        },
+                    };
+                    if paste {
+                        host.paste_text();
+                    }
+                }
                 if resp.repaint {
                     host.schedule_repaint(Instant::now());
                 }

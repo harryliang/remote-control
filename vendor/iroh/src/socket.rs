@@ -1601,8 +1601,12 @@ impl<T: Copy> RecentQad<T> {
         fresh: Option<(T, Instant)>,
         now: Instant,
     ) -> Option<T> {
-        if let (Some(port), Some((value, started))) = (port, fresh) {
-            *slot = Some(Self { port, value, expires: started + QAD_GRACE });
+        // A retained connection can replay an older sample than the second
+        // relay that confirmed the address in the preceding report.
+        if let (Some(port), Some((value, observed_at))) = (port, fresh)
+            && slot.as_ref().is_none_or(|s| s.port != port || observed_at + QAD_GRACE >= s.expires)
+        {
+            *slot = Some(Self { port, value, expires: observed_at + QAD_GRACE });
         }
         *slot = slot.filter(|entry| Some(entry.port) == port && now < entry.expires);
         slot.map(|entry| entry.value)
@@ -1644,7 +1648,7 @@ struct Actor {
     direct_addr_done_rx: mpsc::Receiver<()>,
     /// Per-family candidates survive short discovery gaps, not a network change.
     #[cfg(not(wasm_browser))]
-    last_qad_v4: Option<RecentQad<(std::net::SocketAddrV4, bool)>>,
+    last_qad_v4: Option<RecentQad<(std::net::SocketAddrV4, Option<bool>)>>,
     #[cfg(not(wasm_browser))]
     last_qad_v6: Option<RecentQad<std::net::SocketAddrV6>>,
     /// Polling state for [`Actor::notify_quic_network_change`].
@@ -2035,7 +2039,7 @@ impl Actor {
     /// - The local interfaces IP addresses.
     /// - User configured addresses.
     #[cfg(not(wasm_browser))]
-    fn update_direct_addresses(&mut self, fresh: Option<(&net_report::Report, Instant)>) {
+    fn update_direct_addresses(&mut self, report: Option<&net_report::Report>) {
         // We only want to have one DirectAddr for each SocketAddr we have.  So we store
         // this as a map of SocketAddr -> DirectAddrType.  At the end we will construct a
         // DirectAddr from each entry.
@@ -2073,7 +2077,7 @@ impl Actor {
         let effective_qad_v4 = RecentQad::select(
             &mut self.last_qad_v4,
             local_v4_port.filter(|_| netmon_state.have_v4),
-            fresh.and_then(|(r, at)| Some(((r.global_v4?, r.mapping_varies_by_dest().unwrap_or_default()), at))),
+            report.and_then(|r| Some(((r.global_v4?, r.mapping_varies_by_dest()), r.qad_v4_observed_at?))),
             now,
         );
 
@@ -2094,7 +2098,7 @@ impl Actor {
                 }
             });
 
-            if let Some(port) = port && varies {
+            if let Some(port) = port && varies == Some(true) {
                 let mut addr = global_v4;
                 addr.set_port(port);
                 addrs
@@ -2106,7 +2110,7 @@ impl Actor {
         let effective_qad_v6 = RecentQad::select(
             &mut self.last_qad_v6,
             local_v6_port.filter(|_| netmon_state.have_v6),
-            fresh.and_then(|(r, at)| Some((r.global_v6?, at))),
+            report.and_then(|r| r.global_v6.zip(r.qad_v6_observed_at)),
             now,
         );
 
@@ -2124,7 +2128,7 @@ impl Actor {
         }
 
         // Finally create and store store all these direct addresses
-        let stored_addrs = addrs
+        let stored_addrs: BTreeSet<DirectAddr> = addrs
             .into_iter()
             .filter_map(|(addr, (typ, flags))| {
                 // Filter out deprecated IPs
@@ -2135,6 +2139,13 @@ impl Actor {
                 Some(DirectAddr { addr, typ })
             })
             .collect();
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let mut counts = BTreeMap::new();
+            for addr in &stored_addrs {
+                *counts.entry(addr.typ).or_insert(0usize) += 1;
+            }
+            debug!(?counts, "direct candidates by type");
+        }
         self.sock.store_direct_addresses(stored_addrs);
     }
 
@@ -2226,7 +2237,7 @@ impl Actor {
         }
 
         #[cfg(not(wasm_browser))]
-        self.update_direct_addresses(report.as_ref().map(|r| (r, stamp.started)));
+        self.update_direct_addresses(report.as_ref());
     }
 }
 
@@ -3137,7 +3148,12 @@ mod tests {
         let sock = socket_ep(SecretKey::from_bytes(&[7u8; 32])).await.unwrap();
         let old: SocketAddrV4 = "192.0.2.11:52299".parse().unwrap();
         let new: SocketAddrV4 = "192.0.2.12:53000".parse().unwrap();
-        let report = |addr| Report { udp_v4: true, global_v4: Some(addr), ..Default::default() };
+        let report = |addr| Report {
+            udp_v4: true,
+            global_v4: Some(addr),
+            qad_v4_observed_at: Some(time::Instant::now()),
+            ..Default::default()
+        };
         let published = |addr| sock.ip_addrs().get().iter().any(|a|
             a.addr == std::net::SocketAddr::V4(addr) && a.typ == DirectAddrType::Qad);
         let stamp = ProbeStamp::new(0);
@@ -3165,6 +3181,73 @@ mod tests {
         assert!(!published(old), "a late old-network probe must not restore the address");
         apply(&sock, Some((report(new), ProbeStamp::new(1)))).await;
         assert!(published(new));
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn qad_reused_snapshot_does_not_extend_grace() {
+        use super::{ActorMessage, ProbeStamp, QAD_GRACE};
+        use crate::{endpoint::DirectAddrType, net_report::Report};
+
+        let sock = socket_ep(SecretKey::from_bytes(&[8u8; 32])).await.unwrap();
+        tokio::time::pause();
+        let addr = "192.0.2.13:53000".parse().unwrap();
+        let observed = time::Instant::now();
+        for age in [Duration::ZERO, QAD_GRACE / 2, QAD_GRACE, Duration::ZERO] {
+            let at = if age.is_zero() { time::Instant::now() } else { observed };
+            if !age.is_zero() {
+                tokio::time::advance(QAD_GRACE / 2).await;
+            }
+            let report = Report {
+                udp_v4: true,
+                global_v4: Some(addr),
+                qad_v4_observed_at: Some(at),
+                ..Default::default()
+            };
+            let (done, ack) = tokio::sync::oneshot::channel();
+            sock.actor_sender.send(ActorMessage::TestReport(
+                Some((Box::new(report), ProbeStamp::new(0))), done,
+            )).await.unwrap();
+            time::timeout(Duration::from_secs(3), ack).await.unwrap().unwrap();
+            let published = sock.ip_addrs().get().iter().any(|a|
+                a.addr == std::net::SocketAddr::V4(addr) && a.typ == DirectAddrType::Qad);
+            assert_eq!(published, age < QAD_GRACE, "snapshot age {age:?}");
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test(start_paused = true)]
+    async fn qad_equal_reports_propagate_new_observations_via_probe_stamp() {
+        use super::{ProbeStamp, QAD_GRACE, RecentQad};
+        use crate::net_report::Report;
+        use n0_watcher::{Watchable, Watcher};
+
+        let first = time::Instant::now();
+        let addr: SocketAddrV4 = "192.0.2.17:50124".parse().unwrap();
+        let mut report = Report {
+            udp_v4: true,
+            global_v4: Some(addr),
+            qad_v4_observed_at: Some(first),
+            ..Default::default()
+        };
+        let channel = Watchable::new((Some(report.clone()), ProbeStamp::new(0)));
+        let mut watcher = channel.watch();
+        let mut slot = None;
+        let port = Some(50123);
+        RecentQad::select(&mut slot, port, Some((addr, first)), first);
+
+        tokio::time::advance(QAD_GRACE / 2).await;
+        let second = time::Instant::now();
+        report.qad_v4_observed_at = Some(second);
+        assert_eq!(watcher.get().0.as_ref(), Some(&report));
+        channel.set((Some(report), ProbeStamp::new(0))).unwrap();
+        let (updated, _) = time::timeout(Duration::from_secs(1), watcher.updated()).await.unwrap().unwrap();
+        let updated = updated.unwrap();
+        assert_eq!(updated.qad_v4_observed_at, Some(second));
+        RecentQad::select(&mut slot, port, updated.global_v4.zip(updated.qad_v4_observed_at), second);
+        // Even a later replay of the first relay must not shorten the grace.
+        assert_eq!(RecentQad::select(&mut slot, port, Some((addr, first)), first + QAD_GRACE), Some(addr));
+        assert_eq!(RecentQad::select(&mut slot, port, None, second + QAD_GRACE), None);
     }
 
     #[cfg(not(wasm_browser))]

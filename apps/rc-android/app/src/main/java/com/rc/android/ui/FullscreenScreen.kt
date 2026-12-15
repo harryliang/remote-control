@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -87,6 +88,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
@@ -204,7 +206,12 @@ fun FullscreenScreen(
     val hostComposeView = LocalView.current
     val sendNativeFrame by rememberUpdatedState(onTouchFrame)
     val nativeInput = remember(hostComposeView) {
-        NativeTouchInput({ hostComposeView.postOnAnimation(it) }, { sendNativeFrame(it) })
+        NativeTouchInput(
+            schedule = { hostComposeView.postOnAnimation(it) },
+            send = { sendNativeFrame(it) },
+            scheduleDelayed = { r, delayMs -> hostComposeView.postDelayed(r, delayMs) },
+            cancelDelayed = { r -> hostComposeView.removeCallbacks(r) },
+        )
     }
     // A Mac host has its own shortcut catalogue, order and custom keys; a Windows host keeps MorphKeyStore's.
     val morphKeys = morphKeySet(state.hostMac)
@@ -1025,6 +1032,50 @@ fun FullscreenScreen(
             onReleaseModifiers = ::releaseArmedModifiers,
             onToggleKeyboard = { currentToggleKeyboard() },
         )
+    }
+
+    val nativeTouchSlopPx = LocalViewConfiguration.current.touchSlop
+    val nativeHoldDragSlopPx = with(density) { DIRECT_HOLD_DRAG_SLOP_DP.dp.toPx() }
+    val nativeHoldCallbacks = remember(nativeInput) {
+        object : NativeTouchHoldCallbacks {
+            override fun onLongPressStart(pos: Offset, totalMs: Long) {
+                capsuleDimmed = true
+                if (morphImeMode == MorphImeMode.Draft) {
+                    morphImeMode = MorphImeMode.None
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                }
+                startLongPressRing(pos, totalMs)
+            }
+            override fun onLongPressCancel() {
+                cancelLongPressRing()
+            }
+            override fun onHoldArmed(pos: Offset) {
+                cancelLongPressRing()
+                holdBuzz()
+                directHoldArmedPos = pos
+            }
+            override fun onHoldCleared() {
+                directHoldArmedPos = null
+            }
+            override fun onRightClick(pos: Offset, normX: Float, normY: Float) {
+                directHoldArmedPos = null
+                triggerRipple(pos, isRight = true)
+                cursorNormX = normX
+                cursorNormY = normY
+                lastTapNormX = normX
+                lastTapNormY = normY
+                currentOnMouseMove(normX, normY)
+                currentOnMouseButton(1, true)
+                currentOnMouseButton(1, false)
+                releaseArmedModifiers()
+            }
+        }
+    }
+    SideEffect {
+        nativeInput.touchSlopPx = nativeTouchSlopPx
+        nativeInput.holdDragSlopPx = nativeHoldDragSlopPx
+        nativeInput.holdCallbacks = nativeHoldCallbacks
     }
 
     LaunchedEffect(state.remoteRelativeMouse, externalMouseActive, gameMouseAvailable, menuExpanded, gameMouse?.granted) {

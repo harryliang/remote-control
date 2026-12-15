@@ -219,11 +219,6 @@ impl PrivacyController {
 
     pub(crate) fn restore_dpi_if_idle(&self) {}
 
-    /// The Mac has no pop-out (detached display) windows.
-    pub fn permits_detached_display(&self) -> bool {
-        false
-    }
-
     pub fn popout_grant(&self, _peer: &str, _conn: &iroh::endpoint::Connection) -> Option<crate::proto::Msg> {
         None
     }
@@ -232,10 +227,6 @@ impl PrivacyController {
 
     pub fn admit_detached(&self, _peer: &str, _id: &str, _grant: Option<&str>, _register: impl FnOnce(Option<(&str, bool)>)) -> Result<()> {
         Err(crate::monitors::DisplayUnavailable.into())
-    }
-
-    pub fn allows_background_vdisplay_reconcile(&self) -> bool {
-        false
     }
 
     /// Virtual displays a disconnect must keep: none on the Mac.
@@ -305,10 +296,6 @@ impl PrivacyController {
         _dpi_percent: u16,
     ) -> Result<VirtualDisplayInfo> {
         Err(no_virtual_displays())
-    }
-
-    pub fn close_display(&self, vd: &VirtualDisplayManager, id: &str, before: impl FnOnce()) -> Result<VirtualDisplayInfo> {
-        self.close_display_if_present(vd, id, before)?.ok_or_else(|| anyhow!("虚拟屏不存在: {id}"))
     }
 
     pub fn close_display_if_present(&self, _vd: &VirtualDisplayManager, _id: &str, _before: impl FnOnce()) -> Result<Option<VirtualDisplayInfo>> {

@@ -67,15 +67,12 @@ pub(super) struct Pal {
     pub(super) nav_ind: Color32,
     /// The primary button, top to bottom (subtle ink tone with light theme tinting).
     pub(super) btn_primary: Color32,
-    pub(super) btn_primary_lo: Color32,
     pub(super) btn_primary_hover: Color32,
-    pub(super) btn_primary_hover_lo: Color32,
     pub(super) on_accent: Color32,
     /// The inner top light of raised controls.
     pub(super) btn_rim: Color32,
     /// A switch that is on, top to bottom; one that is off.
     pub(super) switch_on: Color32,
-    pub(super) switch_on_lo: Color32,
     pub(super) switch_off: Color32,
     pub(super) green: Color32,
     pub(super) green_tint: Color32,
@@ -90,10 +87,6 @@ pub(super) struct Pal {
     /// A card that asks to be remembered: [ambient tint, sweeping wave peak, warm core].
     pub(super) ask: [Color32; 3],
     pub(super) ask_glow: Color32,
-    pub(super) scrim: Color32,
-    /// The consent window.
-    pub(super) dlg_solid: Color32,
-    pub(super) dlg_edge: Color32,
     /// Device pictures.
     pub(super) av: Color32,
     /// Whether OKLCH theme tinting is active (`vivid > 3`).
@@ -127,13 +120,10 @@ pub(super) static DARK: Pal = Pal {
     pop: rgba(0x282a34, 0.96),
     nav_ind: rgba(0xffffff, 0.10),
     btn_primary: hex(0xa8abae),
-    btn_primary_lo: hex(0xa8abae),
     btn_primary_hover: hex(0xb6b9bd),
-    btn_primary_hover_lo: hex(0xb6b9bd),
     on_accent: hex(0x101214),
     btn_rim: rgba(0xffffff, 0.12),
     switch_on: hex(0xa8abae),
-    switch_on_lo: hex(0xa8abae),
     switch_off: rgba(0x000000, 0.26),
     green: hex(0x30d158),
     green_tint: rgba(0x30d158, 0.14),
@@ -146,9 +136,6 @@ pub(super) static DARK: Pal = Pal {
     gone: hex(0x5c5f6b),
     ask: [rgba(0xffa828, 0.10), rgba(0xffba3c, 0.36), rgba(0xffda78, 0.14)],
     ask_glow: rgba(0xffa028, 0.42),
-    scrim: rgba(0x020308, 0.48),
-    dlg_solid: hex(0x24252c),
-    dlg_edge: rgba(0xffffff, 0.10),
     av: rgba(0xffffff, 0.10),
     tinted: false,
     accent: hex(0x0a84ff),
@@ -180,13 +167,10 @@ pub(super) static LIGHT: Pal = Pal {
     pop: rgba(0xfcfcfe, 0.97),
     nav_ind: rgba(0xffffff, 0.78),
     btn_primary: hex(0x6b6d71),
-    btn_primary_lo: hex(0x6b6d71),
     btn_primary_hover: hex(0x5e6164),
-    btn_primary_hover_lo: hex(0x5e6164),
     on_accent: hex(0xffffff),
     btn_rim: rgba(0xffffff, 0.90),
     switch_on: hex(0x6b6d71),
-    switch_on_lo: hex(0x6b6d71),
     switch_off: rgba(0x000000, 0.09),
     green: hex(0x28b44c),
     green_tint: rgba(0x34c759, 0.14),
@@ -199,9 +183,6 @@ pub(super) static LIGHT: Pal = Pal {
     gone: hex(0xaeaeb2),
     ask: [rgba(0xffa010, 0.10), rgba(0xffa818, 0.38), rgba(0xffcc55, 0.14)],
     ask_glow: rgba(0xff9600, 0.32),
-    scrim: rgba(0xe4e5e9, 0.38),
-    dlg_solid: hex(0xfbfbfc),
-    dlg_edge: rgba(0x000000, 0.12),
     av: rgba(0xffffff, 0.70),
     tinted: false,
     accent: hex(0x007aff),
@@ -234,12 +215,9 @@ pub(super) fn build_pal(light: bool, axes: theme::ThemeAxes) -> Pal {
     p.accent_text = rgb3(if light { d.accent_lo } else { d.accent_hi });
     p.accent_glow = rgba3(d.accent, if light { 0.18 } else { 0.24 });
     p.btn_primary = rgb3(d.btn_primary);
-    p.btn_primary_lo = rgb3(d.btn_primary_lo);
     p.btn_primary_hover = rgb3(d.btn_hover);
-    p.btn_primary_hover_lo = rgb3(d.btn_hover_lo);
     p.on_accent = rgb3(d.on_accent);
     p.switch_on = p.btn_primary;
-    p.switch_on_lo = p.btn_primary;
     p.shadow = rgba3(d.shadow, if light { 0.22 } else { 0.38 });
     p.nav_ind = if light { rgba(0xffffff, 0.82) } else { rgba3(d.accent, 0.15) };
     p.av_tint = rgba3(d.accent, if light { 0.13 } else { 0.17 });
@@ -359,6 +337,7 @@ pub(super) mod ic {
     pub const FILE: char = '\u{E8A5}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const TEXT: char = '\u{E8E4}';
+    pub const KEYBOARD: char = '\u{E765}';
 }
 
 /// macOS: no Segoe icons; Unicode symbols from Apple Symbols / Arial Unicode instead.
@@ -400,6 +379,7 @@ pub(super) mod ic {
     pub const FILE: char = '\u{25A1}';
     pub const FOLDER: char = '\u{25A3}';
     pub const TEXT: char = '\u{2261}';
+    pub const KEYBOARD: char = '\u{2328}';
 }
 
 

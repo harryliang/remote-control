@@ -164,14 +164,6 @@ fn transport(idle: Duration, keep_alive: Duration, floor: crate::cc::Floor) -> Q
         .build()
 }
 
-/// Wait briefly for a relay connection when dialing without any direct IP addresses,
-/// so QUIC's initial RTT timer does not absorb the relay TLS/auth setup latency.
-pub async fn wait_relay_if_needed(ep: &Endpoint, has_direct: bool, has_relay: bool) {
-    if !has_direct && has_relay {
-        let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
-    }
-}
-
 /// Whether a QUIC connection error came from an active peer/transport rejection
 /// during handshake (e.g. a third-party Hysteria2 / HTTP/3 server at a stale IP
 /// replying `CRYPTO_ERROR(120)` / `no_application_protocol`, wrong certificate,
@@ -239,8 +231,8 @@ pub fn remember_direct_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bo
     true
 }
 
-/// Whether `addrs` contains a direct local/overlay address that can respond
-/// immediately without waiting for relay TLS/auth setup or QAD.
+// Do not hold a potentially fast LAN/overlay path behind relay startup.
+// Stale cached routes still get only the primary part of the dial budget.
 fn has_fast_local_addr(addrs: &[SocketAddr]) -> bool {
     addrs.iter().any(|a| match a.ip() {
         IpAddr::V4(v4) => {
@@ -313,16 +305,58 @@ pub enum DialResult {
     TimedOut,
 }
 
+/// Why a fallback was actually started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialFallbackReason {
+    Timeout,
+    HandshakeAbort,
+}
+
+/// Candidate counts and timings, without peer identifiers or addresses.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct DialFunnel {
+    pub lan_v4: usize,
+    pub overlay_v4: usize,
+    pub wan_v4: usize,
+    pub ipv6: usize,
+    pub relay_count: usize,
+    /// Combined warmup time across both attempts.
+    pub warmup_wait_ms: u128,
+    /// Includes the first attempt's relay warmup.
+    pub primary_elapsed_ms: u128,
+    pub fallback_reason: Option<DialFallbackReason>,
+    pub clear_ip_addrs_timed_out: bool,
+    pub total_elapsed_ms: u128,
+}
+
 /// Outcome of [`connect_with_fallback`].
 pub struct DialOutcome {
     pub result: DialResult,
-    /// True when the initial attempt carrying direct IP candidates failed with an
-    /// active handshake abort (e.g. `CRYPTO_ERROR 120` from an unrelated QUIC
-    /// server at a stale IP) while the fallback attempt without those cached IPs
-    /// did not — proving the cached direct addresses are stale/poisoned.
+    /// An active handshake abort followed by a successful alternate dial.
     pub poisoned_addrs: bool,
+    pub funnel: DialFunnel,
 }
 
+const RELAY_WARMUP_MAX: Duration = Duration::from_millis(1200);
+const CLEAR_IP_MAX: Duration = Duration::from_millis(100);
+
+fn retry_or_cleanup_budget(limit: Duration, has_addrs: bool, alternate: bool) -> Duration {
+    if alternate {
+        (limit / 4).min(Duration::from_secs(3))
+    } else if has_addrs && limit > Duration::from_millis(500) {
+        CLEAR_IP_MAX
+    } else {
+        Duration::ZERO
+    }
+}
+
+impl DialFallbackReason {
+    fn confirms_stale_addrs(self, outcome: &DialResult) -> bool {
+        self == Self::HandshakeAbort && matches!(outcome, DialResult::Connected(_))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dial_once(
     ep: &Endpoint,
     id: EndpointId,
@@ -330,37 +364,37 @@ async fn dial_once(
     relays: &[RelayUrl],
     alpn: &[u8],
     opts: Option<ConnectOptions>,
-) -> Result<Connection, ConnectError> {
-    // Only skip the brief relay warm-up wait when we have a fast local/overlay
-    // candidate. A WAN-only NAT address on a cold session endpoint often needs
-    // the relay + QAD to hole-punch across a fresh ephemeral UDP port.
-    wait_relay_if_needed(ep, has_fast_local_addr(addrs), !relays.is_empty()).await;
-    let mut transport: Vec<TransportAddr> = addrs.iter().copied().map(TransportAddr::Ip).collect();
-    transport.extend(relays.iter().cloned().map(TransportAddr::Relay));
-    let target = EndpointAddr::from_parts(id, transport);
-    match opts {
-        None => ep.connect(target, alpn).await,
-        Some(opts) => {
-            let connecting = ep.connect_with_opts(target, alpn, opts).await?;
-            Ok(connecting.await?)
+    deadline: tokio::time::Instant,
+    funnel: &mut DialFunnel,
+) -> DialResult {
+    if !relays.is_empty() && !has_fast_local_addr(addrs) {
+        let now = tokio::time::Instant::now();
+        let warmup = (deadline.saturating_duration_since(now) / 4).min(RELAY_WARMUP_MAX);
+        if !warmup.is_zero() {
+            let _ = tokio::time::timeout_at(now + warmup, ep.online()).await;
         }
+        funnel.warmup_wait_ms += now.elapsed().as_millis();
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return DialResult::TimedOut;
+    }
+    let transport = addrs.iter().copied().map(TransportAddr::Ip)
+        .chain(relays.iter().cloned().map(TransportAddr::Relay));
+    let target = EndpointAddr::from_parts(id, transport);
+    match tokio::time::timeout_at(deadline, async {
+        match opts {
+            None => ep.connect(target, alpn).await,
+            Some(opts) => Ok(ep.connect_with_opts(target, alpn, opts).await?.await?),
+        }
+    }).await {
+        Ok(Ok(conn)) => DialResult::Connected(conn),
+        Ok(Err(err)) => DialResult::Failed(err),
+        Err(_) => DialResult::TimedOut,
     }
 }
 
-/// Dials `id` with `addrs` + `relays` under a shared `limit` deadline.
-///
-/// If `addrs` is non-empty and the initial QUIC handshake is actively aborted
-/// (for instance, a third-party Hysteria2 / HTTP/3 server at a stale cached IP
-/// replying `CRYPTO_ERROR(120)` before the real peer over relay completes TLS),
-/// clears inactive cached IP paths for `id` on `ep` and immediately retries
-/// using `fallback_addrs` + `relays` (typically relay-only, or fresh LAN when
-/// no relays are configured).
-///
-/// If the initial attempt times out with cached IPs, inactive IP paths in the
-/// endpoint's `RemoteStateActor` are also cleared in memory (without setting
-/// `poisoned_addrs`, so an offline/asleep peer never wipes valid saved routes),
-/// and if enough budget remains before `deadline` it falls back once without
-/// the stale IPs.
+/// Dials once with cached candidates, then at most once on the alternate
+/// route after a timeout or active handshake abort, under one shared deadline.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_with_fallback(
     ep: &Endpoint,
@@ -372,45 +406,47 @@ pub async fn connect_with_fallback(
     limit: Duration,
     mut make_opts: impl FnMut() -> Option<ConnectOptions>,
 ) -> DialOutcome {
-    let deadline = tokio::time::Instant::now() + limit;
-    let first = match tokio::time::timeout_at(deadline, dial_once(ep, id, addrs, relays, alpn, make_opts())).await {
-        Ok(Ok(conn)) => {
-            return DialOutcome { result: DialResult::Connected(conn), poisoned_addrs: false };
+    let start = tokio::time::Instant::now();
+    let deadline = start + limit;
+    let alternate = !addrs.is_empty() && (!relays.is_empty()
+        || (!fallback_addrs.is_empty() && fallback_addrs != addrs));
+    let primary_deadline = deadline - retry_or_cleanup_budget(limit, !addrs.is_empty(), alternate);
+    let mut funnel = DialFunnel { relay_count: relays.len(), ..Default::default() };
+    for &addr in addrs {
+        match addr_bucket(addr) {
+            AddrBucket::LanV4 => funnel.lan_v4 += 1,
+            AddrBucket::OverlayV4 => funnel.overlay_v4 += 1,
+            AddrBucket::WanV4 => funnel.wan_v4 += 1,
+            AddrBucket::V6 => funnel.ipv6 += 1,
         }
-        Ok(Err(err)) => err,
-        Err(_) => {
-            if !addrs.is_empty() {
-                ep.clear_ip_addrs(id).await;
-            }
-            return DialOutcome { result: DialResult::TimedOut, poisoned_addrs: false };
-        }
+    }
+    let mut result = dial_once(ep, id, addrs, relays, alpn, make_opts(), primary_deadline, &mut funnel).await;
+    funnel.primary_elapsed_ms = start.elapsed().as_millis();
+    let reason = match &result {
+        DialResult::TimedOut => Some(DialFallbackReason::Timeout),
+        DialResult::Failed(err) if is_connect_timeout(err) => Some(DialFallbackReason::Timeout),
+        DialResult::Failed(err) if alternate && is_handshake_abort(err) => Some(DialFallbackReason::HandshakeAbort),
+        _ => None,
     };
-    let has_alt_route = !relays.is_empty() || (!fallback_addrs.is_empty() && fallback_addrs != addrs);
-    if !addrs.is_empty() && is_connect_timeout(&first) {
-        ep.clear_ip_addrs(id).await;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if has_alt_route && remaining >= Duration::from_secs(2) {
-            return match tokio::time::timeout_at(deadline, dial_once(ep, id, fallback_addrs, relays, alpn, make_opts())).await {
-                Ok(Ok(conn)) => DialOutcome { result: DialResult::Connected(conn), poisoned_addrs: false },
-                Ok(Err(err)) => DialOutcome { result: DialResult::Failed(err), poisoned_addrs: false },
-                Err(_) => DialOutcome { result: DialResult::TimedOut, poisoned_addrs: false },
-            };
+    let mut poisoned_addrs = false;
+    if let Some(reason) = reason && !addrs.is_empty() {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        // With a second dial, protect its budget; otherwise the rest is ours
+        // to use for the cleanup without delaying the overall result.
+        let clear = if alternate { remaining / 4 } else { remaining }.min(CLEAR_IP_MAX);
+        if !clear.is_zero() {
+            funnel.clear_ip_addrs_timed_out =
+                tokio::time::timeout_at(now + clear, ep.clear_ip_addrs(id)).await.is_err();
         }
-        return DialOutcome { result: DialResult::Failed(first), poisoned_addrs: false };
-    }
-    let can_fallback = !addrs.is_empty() && is_handshake_abort(&first) && has_alt_route;
-    if !can_fallback {
-        return DialOutcome { result: DialResult::Failed(first), poisoned_addrs: false };
-    }
-    ep.clear_ip_addrs(id).await;
-    match tokio::time::timeout_at(deadline, dial_once(ep, id, fallback_addrs, relays, alpn, make_opts())).await {
-        Ok(Ok(conn)) => DialOutcome { result: DialResult::Connected(conn), poisoned_addrs: true },
-        Ok(Err(err)) => {
-            let poisoned_addrs = !is_handshake_abort(&err);
-            DialOutcome { result: DialResult::Failed(err), poisoned_addrs }
+        if alternate && tokio::time::Instant::now() < deadline {
+            funnel.fallback_reason = Some(reason);
+            result = dial_once(ep, id, fallback_addrs, relays, alpn, make_opts(), deadline, &mut funnel).await;
+            poisoned_addrs = reason.confirms_stale_addrs(&result);
         }
-        Err(_) => DialOutcome { result: DialResult::TimedOut, poisoned_addrs: true },
     }
+    funnel.total_elapsed_ms = start.elapsed().as_millis();
+    DialOutcome { result, poisoned_addrs, funnel }
 }
 
 /// Fast-drop, single-spike-resistant RTT filter (ms) for the lobby and session stats.
@@ -507,6 +543,31 @@ pub fn path_kind(addr: &TransportAddr) -> PathKind {
         TransportAddr::Relay(u) if public_index(u).is_some() => PathKind::Public,
         TransportAddr::Relay(_) => PathKind::Relay,
         _ => PathKind::Direct,
+    }
+}
+
+/// Sends a short burst of 1-byte datagrams on a meet connection so the
+/// smoothed RTT converges before the next path decision.
+pub async fn settle_rtt(conn: Connection) {
+    const PING: &[u8] = &[0];
+    let (_, start_rtt) = selected_path(&conn);
+    for step in 0..16u8 {
+        if conn.close_reason().is_some() {
+            break;
+        }
+        if conn.send_datagram(PING.into()).is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let _ = conn.send_datagram(PING.into());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (_, rtt) = selected_path(&conn);
+        if step >= 4 && rtt > 0.0 && rtt <= 240.0 {
+            break;
+        }
+        if step >= 8 && start_rtt > 0.0 && rtt >= start_rtt * 0.85 {
+            break;
+        }
     }
 }
 
@@ -743,10 +804,73 @@ mod tests {
         let merged_with_lan = merge_live_addrs(Some(wan_live), Some(lan_fresh), &existing);
         assert_eq!(merged_with_lan, vec![wan_live, lan_fresh, overlay, v6]);
 
-        // Fast local classification distinguishes LAN/Overlay/ULA from WAN NAT addresses.
-        assert!(has_fast_local_addr(&[lan_fresh]));
-        assert!(has_fast_local_addr(&[overlay]));
-        assert!(has_fast_local_addr(&["[fd7a:115c::1]:51234".parse().unwrap()]));
-        assert!(!has_fast_local_addr(&[wan_live, v6]));
     }
+
+    #[test]
+    fn lan_overlay_and_loopback_never_wait_for_relay_prewarm() {
+        for addr in [
+            "10.0.0.1:7", "172.16.0.1:7", "192.168.1.10:7", "100.64.0.7:7",
+            "100.127.255.254:7", "127.0.0.1:7", "[::1]:7", "[fc00::1]:7", "[fd00::1]:7",
+        ] {
+            assert!(has_fast_local_addr(&[addr.parse().unwrap()]), "{addr}");
+        }
+        for addr in ["203.0.113.5:7", "100.63.255.254:7", "100.128.0.1:7", "[2001:db8::1]:7"] {
+            assert!(!has_fast_local_addr(&[addr.parse().unwrap()]), "{addr}");
+        }
+        assert!(!has_fast_local_addr(&[]));
+    }
+
+    #[test]
+    fn fallback_budget_is_capped_and_direct_only_reserves_cleanup() {
+        assert_eq!(retry_or_cleanup_budget(Duration::from_secs(15), true, true), Duration::from_secs(3));
+        assert_eq!(retry_or_cleanup_budget(Duration::from_secs(2), true, true), Duration::from_millis(500));
+        assert_eq!(retry_or_cleanup_budget(Duration::from_secs(15), false, false), Duration::ZERO);
+        assert_eq!(retry_or_cleanup_budget(Duration::from_millis(500), true, false), Duration::ZERO);
+        assert_eq!(retry_or_cleanup_budget(Duration::from_millis(501), true, false), Duration::from_millis(100));
+        assert_eq!(retry_or_cleanup_budget(Duration::from_secs(15), true, false), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn handshake_abort_with_failed_fallback_does_not_poison_saved_addrs() {
+        let reason = DialFallbackReason::HandshakeAbort;
+        assert!(!reason.confirms_stale_addrs(&DialResult::TimedOut));
+        assert!(!reason.confirms_stale_addrs(&DialResult::Failed(ConnectionError::LocallyClosed.into())));
+        assert!(!reason.confirms_stale_addrs(&DialResult::Failed(ConnectionError::TimedOut.into())));
+    }
+
+    #[test]
+    fn cold_dial_timeout_preserves_budget_for_real_loopback_fallback() {
+        use iroh::endpoint::{RelayMode, presets};
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let builder = || Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+                .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+            let ep = builder().bind().await.unwrap();
+            let peer = builder().alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+            let id = peer.id();
+            let target = peer.bound_sockets()[0];
+            let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let stale = blackhole.local_addr().unwrap();
+            let accepted = tokio::spawn(async move {
+                let conn = peer.accept().await.unwrap().await.unwrap();
+                (peer, conn)
+            });
+            let out = tokio::time::timeout(Duration::from_secs(5),
+                connect_with_fallback(&ep, id, &[stale], &[], &[target], ALPN, Duration::from_secs(4), || None))
+                .await.unwrap();
+            assert!(matches!(out.result, DialResult::Connected(_)));
+            assert!(!out.poisoned_addrs);
+            assert_eq!(out.funnel.lan_v4, 0); // Loopback is in the existing WAN v4 storage bucket.
+            assert_eq!(out.funnel.wan_v4, 1);
+            assert_eq!(out.funnel.relay_count, 0);
+            assert_eq!(out.funnel.warmup_wait_ms, 0);
+            assert_eq!(out.funnel.fallback_reason, Some(DialFallbackReason::Timeout));
+            assert!(out.funnel.total_elapsed_ms >= out.funnel.primary_elapsed_ms);
+            let _peer = tokio::time::timeout(Duration::from_secs(1), accepted).await.unwrap().unwrap();
+            let zero = connect_with_fallback(&ep, id, &[stale], &[], &[target], ALPN, Duration::ZERO, || None).await;
+            assert!(matches!(zero.result, DialResult::TimedOut));
+            assert_eq!(zero.funnel.fallback_reason, None);
+            assert!(!zero.poisoned_addrs);
+        });
+    }
+
 }

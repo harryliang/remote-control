@@ -6,6 +6,8 @@
 
 use std::collections::HashSet;
 
+use crate::store::hotkeys::{self, Action, Hotkeys};
+
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_PAUSE, VK_SCROLL,
@@ -26,9 +28,6 @@ pub fn lock_keys() -> u8 {
 const CTRL: [u16; 2] = [0x1D, 0xE01D];
 const ALT: [u16; 2] = [0x38, 0xE038];
 const SHIFT: [u16; 2] = [0x2A, 0x36];
-const VK_Q: u32 = 'Q' as u32;
-const VK_Z: u32 = 'Z' as u32;
-const VK_END: u32 = 0x23;
 const VK_LEFT: u32 = 0x25;
 const VK_RIGHT: u32 = 0x27;
 
@@ -57,6 +56,7 @@ pub struct Mods {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    pub win: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,10 +67,7 @@ pub enum Route {
     Remote { scan: u16, down: bool },
     /// Keep it from both.
     Drop,
-    Quit,
-    Release,
-    /// Ctrl+Alt+End: ask the host for Ctrl+Alt+Del.
-    Sas,
+    Shortcut(Action),
     Monitor(MonitorKey),
 }
 
@@ -80,6 +77,7 @@ pub enum Route {
 #[derive(Default)]
 pub struct KeyRouter {
     remote: HashSet<u16>,
+    shortcuts_down: HashSet<u16>,
 }
 
 /// Set-1 scan code from the hook's scan code and extended flag; 0 if the
@@ -106,30 +104,49 @@ pub fn event_scan_code(vk: u32, raw: u32, extended: bool) -> u16 {
     }
 }
 
+impl Mods {
+    pub(crate) fn bits(self) -> u8 {
+        u8::from(self.ctrl) * hotkeys::CTRL | u8::from(self.alt) * hotkeys::ALT
+            | u8::from(self.shift) * hotkeys::SHIFT | u8::from(self.win) * hotkeys::WIN
+    }
+}
+
+pub(crate) fn shortcut(keys: Hotkeys, vk: u32, mods: Mods, boss: bool) -> Option<Action> {
+    Action::ALL.into_iter().find(|&a| {
+        (a != Action::Boss || boss) && keys.get(a).is_some_and(|h| h.matches(vk, mods.bits()))
+    })
+}
+
 impl KeyRouter {
-    /// `local` is what the local system thinks is held (keys it saw before
-    /// the hook took over); keys sent to the host never reach it.
-    pub fn route(&mut self, vk: u32, scan: u16, down: bool, local: Mods) -> Route {
+    /// Local modifiers include keys the hook did not see go down.
+    pub fn route(&mut self, vk: u32, scan: u16, down: bool, local: Mods, keys: Hotkeys) -> Route {
         if scan == 0 {
             return Route::Drop;
         }
         if !down {
+            if self.shortcuts_down.remove(&scan) {
+                return Route::Drop;
+            }
             return if self.remote.remove(&scan) { Route::Remote { scan, down } } else { Route::Local };
         }
-        let held = |set: [u16; 2]| set.iter().any(|s| self.remote.contains(s));
-        let (ctrl, alt) = (local.ctrl || held(CTRL), local.alt || held(ALT));
-        if ctrl && alt && (local.shift || held(SHIFT)) {
-            match vk {
-                VK_Q => return Route::Quit,
-                VK_Z => return Route::Release,
-                _ => {}
+        if self.shortcuts_down.contains(&scan) {
+            return Route::Drop;
+        }
+        if !self.remote.contains(&scan) {
+            let held = |set: [u16; 2]| set.iter().any(|s| self.remote.contains(s));
+            let mods = Mods {
+                ctrl: local.ctrl || held(CTRL),
+                alt: local.alt || held(ALT),
+                shift: local.shift || held(SHIFT),
+                win: local.win || held([0xE05B, 0xE05C]),
+            };
+            if let Some(action) = shortcut(keys, vk, mods, true) {
+                self.shortcuts_down.insert(scan);
+                return Route::Shortcut(action);
             }
-            if let Some(m) = monitor_key(vk) {
+            if mods.ctrl && mods.alt && mods.shift && !mods.win && let Some(m) = monitor_key(vk) {
                 return Route::Monitor(m);
             }
-        }
-        if ctrl && alt && vk == VK_END {
-            return Route::Sas;
         }
         self.remote.insert(scan);
         Route::Remote { scan, down }
@@ -145,84 +162,113 @@ impl KeyRouter {
     pub fn clear(&mut self) {
         self.remote.clear();
     }
+
+    /// Once the hook is removed, Windows owns the releases of swallowed keys.
+    pub fn reset_shortcuts(&mut self) {
+        self.shortcuts_down.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const NONE: Mods = Mods { ctrl: false, alt: false, shift: false };
+    const VK_Q: u32 = b'Q' as u32;
+    const VK_Z: u32 = b'Z' as u32;
+    const VK_END: u32 = 0x23;
+
+    fn route(router: &mut KeyRouter, vk: u32, scan: u16, down: bool, mods: Mods) -> Route {
+        router.route(vk, scan, down, mods, Hotkeys::default())
+    }
+
+    const NONE: Mods = Mods { ctrl: false, alt: false, shift: false, win: false };
+
+    #[test]
+    fn custom_shortcuts_consume_repeat_and_release_without_leaking() {
+        let mut router = KeyRouter::default();
+        let alt = Mods { alt: true, ..NONE };
+        let keys = Hotkeys::default().with(Action::Fullscreen, Some("Alt+Enter".parse().unwrap())).unwrap();
+        assert_eq!(router.route(0x0D, 0x1C, true, alt, keys), Route::Shortcut(Action::Fullscreen));
+        assert_eq!(router.route(0x0D, 0x1C, true, alt, keys), Route::Drop);
+        assert_eq!(router.route(0x0D, 0x1C, false, NONE, keys), Route::Drop);
+        assert_eq!(router.route(0x0D, 0x1C, true, NONE, keys), Route::Remote { scan: 0x1C, down: true });
+        let keys = keys.with(Action::Fullscreen, None).unwrap();
+        assert_eq!(router.route(0x0D, 0x1C, false, NONE, keys), Route::Remote { scan: 0x1C, down: false });
+        assert_eq!(shortcut(keys, 0x0D, alt, false), None);
+        assert_eq!(shortcut(keys, b'H'.into(), Mods { ctrl: true, alt: true, ..NONE }, false), None);
+    }
 
     #[test]
     fn keys_pressed_through_the_hook_are_released_on_the_host() {
         let mut r = KeyRouter::default();
-        assert_eq!(r.route(0x5B, 0xE05B, true, NONE), Route::Remote { scan: 0xE05B, down: true });
-        assert_eq!(r.route(0x5B, 0xE05B, true, NONE), Route::Remote { scan: 0xE05B, down: true });
-        assert_eq!(r.route(0x5B, 0xE05B, false, NONE), Route::Remote { scan: 0xE05B, down: false });
+        assert_eq!(route(&mut r, 0x5B, 0xE05B, true, NONE), Route::Remote { scan: 0xE05B, down: true });
+        assert_eq!(route(&mut r, 0x5B, 0xE05B, true, NONE), Route::Remote { scan: 0xE05B, down: true });
+        assert_eq!(route(&mut r, 0x5B, 0xE05B, false, NONE), Route::Remote { scan: 0xE05B, down: false });
         // The local system saw this one go down, so it gets the release.
-        assert_eq!(r.route(0x41, 0x1E, false, NONE), Route::Local);
+        assert_eq!(route(&mut r, 0x41, 0x1E, false, NONE), Route::Local);
     }
 
     #[test]
     fn hotkeys_with_modifiers_from_either_side() {
         let mut r = KeyRouter::default();
         for (vk, s) in [(0xA2, 0x1D), (0xA4, 0x38), (0xA0, 0x2A)] {
-            assert!(matches!(r.route(vk, s, true, NONE), Route::Remote { .. }));
+            assert!(matches!(route(&mut r, vk, s, true, NONE), Route::Remote { .. }));
         }
-        assert_eq!(r.route(VK_Z, 0x2C, true, NONE), Route::Release);
+        assert_eq!(route(&mut r, VK_Z, 0x2C, true, NONE), Route::Shortcut(Action::Release));
         r.clear();
         // Ctrl and Alt were held before the hook; Shift goes through it.
-        let local = Mods { ctrl: true, alt: true, shift: false };
-        assert!(matches!(r.route(0xA1, 0x36, true, local), Route::Remote { .. }));
-        assert_eq!(r.route(VK_Q, 0x10, true, local), Route::Quit);
+        let local = Mods { ctrl: true, alt: true, shift: false, win: false };
+        assert!(matches!(route(&mut r, 0xA1, 0x36, true, local), Route::Remote { .. }));
+        assert_eq!(route(&mut r, VK_Q, 0x10, true, local), Route::Shortcut(Action::Quit));
         // Without all three, Q is just a key.
         let mut r = KeyRouter::default();
-        assert_eq!(r.route(VK_Q, 0x10, true, Mods { ctrl: true, alt: true, shift: false }), Route::Remote { scan: 0x10, down: true });
-        assert_eq!(r.route(VK_END, 0xE04F, true, Mods { ctrl: true, alt: true, shift: false }), Route::Sas);
-        assert_eq!(r.route(VK_END, 0xE04F, true, Mods { ctrl: true, alt: false, shift: false }), Route::Remote { scan: 0xE04F, down: true });
+        assert_eq!(route(&mut r, VK_Q, 0x10, true, Mods { ctrl: true, alt: true, shift: false, win: false }), Route::Remote { scan: 0x10, down: true });
+        assert_eq!(route(&mut r, VK_END, 0xE04F, true, Mods { ctrl: true, alt: true, shift: false, win: false }), Route::Shortcut(Action::Sas));
+        assert_eq!(route(&mut r, VK_END, 0xE04F, false, NONE), Route::Drop);
+        assert_eq!(route(&mut r, VK_END, 0xE04F, true, Mods { ctrl: true, alt: false, shift: false, win: false }), Route::Remote { scan: 0xE04F, down: true });
     }
 
     #[test]
     fn display_hotkeys() {
-        let all = Mods { ctrl: true, alt: true, shift: true };
+        let all = Mods { ctrl: true, alt: true, shift: true, win: false };
         let mut r = KeyRouter::default();
-        assert_eq!(r.route(VK_LEFT, 0xE04B, true, all), Route::Monitor(MonitorKey::Prev));
-        assert_eq!(r.route(VK_RIGHT, 0xE04D, true, all), Route::Monitor(MonitorKey::Next));
-        assert_eq!(r.route(0x31, 0x02, true, all), Route::Monitor(MonitorKey::Pick(0)));
-        assert_eq!(r.route(0x39, 0x0A, true, all), Route::Monitor(MonitorKey::Pick(8)));
+        assert_eq!(route(&mut r, VK_LEFT, 0xE04B, true, all), Route::Monitor(MonitorKey::Prev));
+        assert_eq!(route(&mut r, VK_RIGHT, 0xE04D, true, all), Route::Monitor(MonitorKey::Next));
+        assert_eq!(route(&mut r, 0x31, 0x02, true, all), Route::Monitor(MonitorKey::Pick(0)));
+        assert_eq!(route(&mut r, 0x39, 0x0A, true, all), Route::Monitor(MonitorKey::Pick(8)));
         // Released without having gone to the host: the local system gets the release.
-        assert_eq!(r.route(VK_RIGHT, 0xE04D, false, all), Route::Local);
+        assert_eq!(route(&mut r, VK_RIGHT, 0xE04D, false, all), Route::Local);
         // 0, the number pad and arrows without all three modifiers go to the host.
-        assert_eq!(r.route(0x30, 0x0B, true, all), Route::Remote { scan: 0x0B, down: true });
-        assert_eq!(r.route(0x61, 0x4F, true, all), Route::Remote { scan: 0x4F, down: true });
-        let ctrl_alt = Mods { ctrl: true, alt: true, shift: false };
-        assert_eq!(r.route(VK_LEFT, 0xE04B, true, ctrl_alt), Route::Remote { scan: 0xE04B, down: true });
+        assert_eq!(route(&mut r, 0x30, 0x0B, true, all), Route::Remote { scan: 0x0B, down: true });
+        assert_eq!(route(&mut r, 0x61, 0x4F, true, all), Route::Remote { scan: 0x4F, down: true });
+        let ctrl_alt = Mods { ctrl: true, alt: true, shift: false, win: false };
+        assert_eq!(route(&mut r, VK_LEFT, 0xE04B, true, ctrl_alt), Route::Remote { scan: 0xE04B, down: true });
         // Modifiers sent through the hook count too.
         let mut r = KeyRouter::default();
         for (vk, s) in [(0xA2, 0x1D), (0xA4, 0x38), (0xA1, 0x36)] {
-            assert!(matches!(r.route(vk, s, true, NONE), Route::Remote { .. }));
+            assert!(matches!(route(&mut r, vk, s, true, NONE), Route::Remote { .. }));
         }
-        assert_eq!(r.route(0x32, 0x03, true, NONE), Route::Monitor(MonitorKey::Pick(1)));
+        assert_eq!(route(&mut r, 0x32, 0x03, true, NONE), Route::Monitor(MonitorKey::Pick(1)));
     }
 
     #[test]
     fn after_release_nothing_is_left_held_on_the_host() {
         let mut r = KeyRouter::default();
-        r.route(0x5B, 0xE05B, true, NONE);
+        route(&mut r, 0x5B, 0xE05B, true, NONE);
         r.clear();
-        assert_eq!(r.route(0x5B, 0xE05B, false, NONE), Route::Local);
+        assert_eq!(route(&mut r, 0x5B, 0xE05B, false, NONE), Route::Local);
     }
 
     #[test]
     fn drain_remote_returns_held_keys_and_clears_router() {
         let mut r = KeyRouter::default();
-        assert_eq!(r.route(0x57, 0x11, true, NONE), Route::Remote { scan: 0x11, down: true });
-        assert_eq!(r.route(0xA2, 0x1D, true, NONE), Route::Remote { scan: 0x1D, down: true });
+        assert_eq!(route(&mut r, 0x57, 0x11, true, NONE), Route::Remote { scan: 0x11, down: true });
+        assert_eq!(route(&mut r, 0xA2, 0x1D, true, NONE), Route::Remote { scan: 0x1D, down: true });
         let mut held = r.drain_remote();
         held.sort_unstable();
         assert_eq!(held, vec![0x11, 0x1D]);
         assert!(r.drain_remote().is_empty());
-        assert_eq!(r.route(0x57, 0x11, false, NONE), Route::Local);
+        assert_eq!(route(&mut r, 0x57, 0x11, false, NONE), Route::Local);
     }
 
     #[cfg(windows)]
@@ -242,6 +288,6 @@ mod tests {
         assert_eq!(scan_code(0x36, true), 0x36);
         assert_eq!(scan_code(0x21D, false), 0);
         let mut r = KeyRouter::default();
-        assert_eq!(r.route(0xA2, 0, true, NONE), Route::Drop);
+        assert_eq!(route(&mut r, 0xA2, 0, true, NONE), Route::Drop);
     }
 }

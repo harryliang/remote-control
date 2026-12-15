@@ -28,7 +28,7 @@ use super::{
     PrivacyController,
     driver::{
         ActiveTargetKey, collect_active_targets, extra_is_restored, is_headless_placeholder_path,
-        lock_workstation_and_wait, path_is_virtual, target_is_active,
+        lock_workstation_and_wait, path_is_virtual, target_is_active, virtual_output,
     },
     restore_incomplete,
 };
@@ -57,9 +57,8 @@ pub(super) struct RecoveryMarker {
 }
 
 pub(super) fn boot_id() -> Option<u32> {
-    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters")
-        .ok()?.get_value("BootId").ok()
+    crate::reg::Key::open(crate::reg::HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters")
+        .ok()?.dword("BootId").ok()
 }
 
 pub(super) fn is_new_boot(saved: Option<u32>, current: Option<u32>) -> bool {
@@ -72,11 +71,6 @@ fn same_target(p: &DISPLAYCONFIG_PATH_INFO, q: &DISPLAYCONFIG_PATH_INFO) -> bool
 
 fn same_source(p: &DISPLAYCONFIG_PATH_INFO, q: &DISPLAYCONFIG_PATH_INFO) -> bool {
     same_luid(p.sourceInfo.adapterId, q.sourceInfo.adapterId) && p.sourceInfo.id == q.sourceInfo.id
-}
-
-fn virtual_output(p: &DISPLAYCONFIG_PATH_INFO, managed: &[VirtualDisplayInfo]) -> bool {
-    p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL ||
-        path_is_virtual(p, managed)
 }
 
 pub(super) fn has_visible_physical_output(paths: &[DISPLAYCONFIG_PATH_INFO], managed: &[VirtualDisplayInfo]) -> bool {
@@ -163,12 +157,13 @@ fn all_display_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
 
 fn without_disconnected(paths: &[DISPLAYCONFIG_PATH_INFO], managed: &[VirtualDisplayInfo],
     all: Option<&[DISPLAYCONFIG_PATH_INFO]>) -> Vec<DISPLAYCONFIG_PATH_INFO> {
-    paths.iter().copied().filter(|p| virtual_output(p, managed) ||
+    paths.iter().copied().filter(|p| !virtual_output(p, managed) &&
+        !is_headless_placeholder_path(p) &&
         !all.is_some_and(|all| target_available(p, all) == Some(false))).collect()
 }
 
 // Never infer headlessness from a failed or empty query or an unresolved saved target.
-fn confirmed_headless_now(active: &[DISPLAYCONFIG_PATH_INFO], all: &[DISPLAYCONFIG_PATH_INFO], managed: &[VirtualDisplayInfo]) -> bool {
+pub(super) fn confirmed_headless_now(active: &[DISPLAYCONFIG_PATH_INFO], all: &[DISPLAYCONFIG_PATH_INFO], managed: &[VirtualDisplayInfo]) -> bool {
     !all.is_empty() && !has_visible_physical_output(active, managed) &&
         !all.iter().any(|p| !virtual_output(p, managed) && !is_headless_placeholder_path(p))
 }
@@ -305,23 +300,58 @@ impl PrivacyController {
         // must still be able to lock and restore when the current desktop cannot be queried.
         let (before, before_modes) = if owned_teardown { Default::default() } else { query_active_config()? };
         let physical_visible = |paths: &[DISPLAYCONFIG_PATH_INFO]| has_visible_physical_output(paths, &managed);
+        let temporary = m.created_vdisp_id.as_deref();
+        let lock_headless = || -> Result<()> {
+            if lock_first && all_display_paths().is_ok_and(|all| {
+                if owned_teardown {
+                    query_active_config().is_ok_and(|(active, _)| confirmed_headless_now(&active, &all, &managed))
+                } else {
+                    confirmed_headless_now(&before, &all, &managed)
+                }
+            }) {
+                let _ = lock_workstation_and_wait(self.inner.service);
+                let _ = crate::desktop::follow();
+                Ok(())
+            } else {
+                self.lock_for_recovery(lock_first)
+            }
+        };
         if is_new_boot(m.boot_id, boot_id()) {
-            self.lock_for_recovery(lock_first)?;
-            self.verify_current_layout(m.created_vdisp_id.as_deref())?;
+            if m.had_physical { self.lock_for_recovery(lock_first)?; } else { lock_headless()?; }
+            self.verify_current_layout(temporary, /* same_boot */ false, /* require_physical */ false, false)?;
             return self.finish_marker_recovery(m.icon_snap);
         }
         let recovered_icons = m.icon_snap;
         let raw_paths = structs_from_hex::<DISPLAYCONFIG_PATH_INFO>(&m.paths_hex).context("Invalid recovery path array")?;
         let raw_modes = structs_from_hex::<DISPLAYCONFIG_MODE_INFO>(&m.modes_hex).context("Invalid recovery mode array")?;
+        let (physical, device_paths): (Vec<_>, Vec<_>) = raw_paths.into_iter().enumerate()
+            .filter(|(_, p)| !virtual_output(p, &managed) && !is_headless_placeholder_path(p))
+            .map(|(i, p)| (p, m.path_device_paths.get(i).cloned().flatten()))
+            .unzip();
         let all = if m.had_physical { all_display_paths()? } else { Vec::new() };
-        let (raw_paths, raw_modes) = self.remap_snapshot(&raw_paths, &raw_modes, &m.path_device_paths, &all)?;
-        let (paths, modes) = if m.had_physical {
-            physical_recovery_snapshot(&raw_paths, &raw_modes, &managed)
-        } else {
-            (raw_paths, raw_modes)
-        };
-        let temporary = m.created_vdisp_id.as_deref();
-        if m.had_physical && physical_visible(&before) {
+        let corrupted_headless_marker = m.had_physical && physical.is_empty();
+        if !m.had_physical || corrupted_headless_marker {
+            lock_headless()?;
+            if corrupted_headless_marker {
+                self.verify_current_layout(temporary, /* same_boot */ true, /* require_physical */ false, false)?;
+            } else {
+                self.restore_after_privacy(false, &[], &[], temporary)?;
+            }
+            return self.finish_marker_recovery(recovered_icons);
+        }
+        if m.boot_id.is_none() && m.path_device_paths.is_empty() && !all.is_empty() &&
+            physical.iter().all(|p| !all.iter().any(|q| {
+                same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) ||
+                    same_luid(p.targetInfo.adapterId, q.sourceInfo.adapterId)
+            })) {
+            // Missing legacy keys do not establish a disconnection or a new boot.
+            self.lock_for_recovery(lock_first)?;
+            self.verify_current_layout(temporary, /* same_boot */ true, /* require_physical */ true, false)?;
+            return self.finish_marker_recovery(recovered_icons);
+        }
+        let (paths, modes) = self.remap_snapshot(&physical, &raw_modes, &device_paths, &all)?;
+        let (paths, modes) = physical_recovery_snapshot(&paths, &modes, &managed);
+        if physical_visible(&before) {
             let temp = temporary.and_then(|id| managed.iter().find(|d| d.id.eq_ignore_ascii_case(id)));
             if temporary.is_some() && self.inner.vdisplay.is_none() {
                 bail!("无法核实临时隐私屏 / Cannot verify the temporary privacy display");
@@ -386,43 +416,57 @@ impl PrivacyController {
                 || thread::sleep(Duration::from_millis(250)))?;
         } else {
             self.lock_for_recovery(lock_first)?;
-            self.restore_after_privacy(m.had_physical, &paths, &modes, temporary)?;
+            self.restore_after_privacy(true, &paths, &modes, temporary)?;
         }
         drop(pause);
         self.finish_marker_recovery(recovered_icons)
     }
 
-    pub(super) fn verify_current_layout(&self, temporary_id: Option<&str>) -> Result<()> {
+    pub(super) fn verify_current_layout(&self, temporary_id: Option<&str>, same_boot: bool,
+        require_physical: bool, close_unidentified_temporaries: bool) -> Result<()> {
         crate::desktop::follow()?;
-        let managed = self.inner.vdisplay.as_ref().map(|vd| vd.list()).unwrap_or_default();
-        let temporary = temporary_id.and_then(|id| managed.iter().find(|d| d.id.eq_ignore_ascii_case(id)));
-        let temporary_key = temporary.map(|d| {
-            let mut p = DISPLAYCONFIG_PATH_INFO::default();
-            p.targetInfo.adapterId = d.adapter_luid;
-            p.targetInfo.id = d.target_id;
-            p
-        });
+        let vd = self.inner.vdisplay.as_ref();
+        let mut managed = vd.map(|vd| vd.list()).unwrap_or_default();
+        let temporary: Vec<_> = managed.iter().filter(|d| {
+            temporary_id.is_some_and(|id| d.id.eq_ignore_ascii_case(id)) ||
+                (close_unidentified_temporaries && d.kind == vdisplay::DisplayKind::Temporary)
+        }).cloned().collect();
+        let acceptable = |active: &[_], modes: &[_], all: &[_], managed: &[_]| {
+            (!require_physical || has_visible_physical_output(active, managed)) &&
+                accepted_layout(active, modes, all, managed, None)
+        };
         let (mut active, mut modes) = query_active_config()?;
         let mut all = all_display_paths()?;
-        if !accepted_layout(&active, &modes, &all, &managed, None) &&
+        if !acceptable(&active, &modes, &all, &managed) &&
             !has_visible_physical_output(&active, &managed) {
             if !restore_display_config(None, None) { bail!("Windows could not restore a usable display layout"); }
             (active, modes) = query_active_config()?;
             all = all_display_paths()?;
         }
-        if !accepted_layout(&active, &modes, &all, &managed, None) {
+        if !acceptable(&active, &modes, &all, &managed) {
             bail!("Display layout could not be verified; recovery record retained");
         }
-        if let (Some(d), Some(vd)) = (temporary, &self.inner.vdisplay) {
-            vd.close_privacy_temporary_if_present(&d.id)?;
+        if let Some(vd) = vd {
+            for d in &temporary {
+                vd.close_privacy_temporary_if_present(&d.id)?;
+            }
+            managed = vd.list();
         }
         let (active, modes) = query_active_config()?;
         let all = all_display_paths()?;
-        // Unclaimed virtual paths could be the old helper's privacy screen.
-        if active.iter().any(|p| p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL &&
-            !path_is_virtual(p, &managed)) ||
-            !accepted_layout(&active, &modes, &all, &managed, temporary_key.as_ref()) {
+        let active_targets = collect_active_targets(&active);
+        if !acceptable(&active, &modes, &all, &managed) ||
+            temporary.iter().any(|d| target_is_active(d, &active_targets)) {
             bail!("Current layout or temporary privacy output could not be verified");
+        }
+        if same_boot {
+            for path in active.iter().filter(|p| p.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL &&
+                !path_is_virtual(p, &managed)) {
+                if super::driver::is_sudovda_adapter(path.targetInfo.adapterId)
+                    .context("Could not verify unclaimed indirect display adapter")? {
+                    bail!("Unclaimed SudoVDA output remains active; recovery record retained");
+                }
+            }
         }
         Ok(())
     }
@@ -507,11 +551,12 @@ impl PrivacyController {
             if had_physical && managed.iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
                 // A locked/unavailable desktop can reject the first restore. Do not
                 // unplug the only visible target just because SetDisplayConfig returned.
+                let physical: Vec<_> = without_disconnected(paths, &managed, None);
                 let deadline = Instant::now() + Duration::from_millis(1200);
                 loop {
-                    if query_active_config().is_ok_and(|(live, _)| original_physical_visible(paths, &live, &managed) ||
-                        all_display_paths().is_ok_and(|all| !paths.is_empty() &&
-                            paths.iter().all(|p| target_available(p, &all) == Some(false)) &&
+                    if query_active_config().is_ok_and(|(live, _)| original_physical_visible(&physical, &live, &managed) ||
+                        all_display_paths().is_ok_and(|all|
+                            physical.iter().all(|p| target_available(p, &all) == Some(false)) &&
                             confirmed_headless_now(&live, &all, &managed))) { break; }
                     if Instant::now() >= deadline {
                         bail!("原物理屏还未激活；保留临时屏和恢复记录 / No original physical output is active; keeping the temporary display");
@@ -599,10 +644,6 @@ pub(super) fn target_signal(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_
         && s.vSyncFreq.Denominator != 0).then_some(s)
 }
 
-fn path_is_saved_virtual(path: &DISPLAYCONFIG_PATH_INFO, vdisps: &[VirtualDisplayInfo]) -> bool {
-    virtual_output(path, vdisps)
-}
-
 /// Strip managed or indirect virtual displays from the physical recovery snapshot so
 /// closing or changing an optional virtual screen can never block restoring the physical
 /// desktop. Compacts any gap left by a removed middle virtual display and anchors `(0, 0)`
@@ -615,10 +656,10 @@ pub(crate) fn physical_recovery_snapshot(
     let phys: Vec<DISPLAYCONFIG_PATH_INFO> = paths
         .iter()
         .copied()
-        .filter(|p| !path_is_saved_virtual(p, managed) && !is_headless_placeholder_path(p))
+        .filter(|p| !virtual_output(p, managed) && !is_headless_placeholder_path(p))
         .collect();
     if phys.is_empty() {
-        return (paths.to_vec(), modes.to_vec());
+        return (Vec::new(), Vec::new());
     }
     let mut out_modes = modes.to_vec();
     normalize_topology_positions(&phys, &mut out_modes);
@@ -649,28 +690,28 @@ pub(super) fn check_saved_layout_with_all(
     now: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO], managed: &[VirtualDisplayInfo],
     all: Option<&[DISPLAYCONFIG_PATH_INFO]>,
 ) -> Result<()> {
-    let saved_filtered = without_disconnected(saved, managed, all);
-    if saved_filtered.is_empty() && !saved.is_empty() && all.is_some_and(|all| confirmed_headless_now(now, all, managed)) {
-        return Ok(());
+    let expected = without_disconnected(saved, managed, all);
+    if expected.is_empty() {
+        if all.is_some_and(|all| confirmed_headless_now(now, all, managed)) {
+            return Ok(());
+        }
+        bail!("no physical targets in recovery snapshot");
     }
+    let disconnected_physical = all.is_some_and(|all| {
+        saved.iter().any(|p| {
+            !virtual_output(p, managed)
+                && !is_headless_placeholder_path(p)
+                && target_available(p, all) == Some(false)
+        })
+    });
     let mut normalized_modes = Vec::new();
-    let (saved, saved_modes) = if saved_filtered.len() < saved.len() {
+    let saved_modes = if disconnected_physical {
         normalized_modes.extend_from_slice(saved_modes);
-        normalize_topology_positions(&saved_filtered, &mut normalized_modes);
-        (saved_filtered.as_slice(), normalized_modes.as_slice())
+        normalize_topology_positions(&expected, &mut normalized_modes);
+        normalized_modes.as_slice()
     } else {
-        (saved, saved_modes)
+        saved_modes
     };
-    let required: Vec<&DISPLAYCONFIG_PATH_INFO> = saved
-        .iter()
-        .filter(|p| !path_is_saved_virtual(p, managed))
-        .collect();
-    let expected: Vec<&DISPLAYCONFIG_PATH_INFO> = if required.is_empty() {
-        saved.iter().collect()
-    } else {
-        required
-    };
-    if expected.is_empty() { bail!("no targets in recovery snapshot"); }
     let virtual_at_origin = now.iter().any(|q| {
         virtual_output(q, managed) && source_rect(q, modes).is_some_and(|(x, y, _, _)| x == 0 && y == 0)
     });
@@ -699,7 +740,8 @@ pub(super) fn check_saved_layout_with_all(
     for p in &expected {
         let id = p.targetInfo;
         let error = |field: &str| anyhow!("target={}:{}:{} differs: {field}", id.adapterId.HighPart, id.adapterId.LowPart, id.id);
-        let q = now.iter().find(|q| same_target(p, q) && !is_headless_placeholder_path(q)).ok_or_else(|| error("missing output"))?;
+        let q = now.iter().find(|q| same_target(p, q) && !virtual_output(q, managed) &&
+            !is_headless_placeholder_path(q)).ok_or_else(|| error("missing output"))?;
         let (x,y,w,h) = source_rect(p, saved_modes).ok_or_else(|| error("saved source mode"))?;
         let (lx,ly,lw,lh) = source_rect(q, modes).ok_or_else(|| error("live source mode"))?;
         let (x, y) = (x + dx, y + dy);
@@ -713,19 +755,17 @@ pub(super) fn check_saved_layout_with_all(
         if !same_refresh(id.refreshRate, q.targetInfo.refreshRate) {
             return Err(rate_error("refresh rate", id.refreshRate, q.targetInfo.refreshRate));
         }
-        if !path_is_virtual(p, managed) {
-            let want = target_signal(p, saved_modes).ok_or_else(|| error("saved target signal"))?;
-            let got = target_signal(q, modes).ok_or_else(|| error("target signal"))?;
-            if want.activeSize != got.activeSize {
-                return Err(error(&format!("signal resolution: expected {}x{}, got {}x{}",
-                    want.activeSize.cx, want.activeSize.cy, got.activeSize.cx, got.activeSize.cy)));
-            }
-            if want.scanLineOrdering != got.scanLineOrdering {
-                return Err(error(&format!("scan order: expected {}, got {}", want.scanLineOrdering.0, got.scanLineOrdering.0)));
-            }
-            if !same_refresh(want.vSyncFreq, got.vSyncFreq) {
-                return Err(rate_error("signal refresh rate", want.vSyncFreq, got.vSyncFreq));
-            }
+        let want = target_signal(p, saved_modes).ok_or_else(|| error("saved target signal"))?;
+        let got = target_signal(q, modes).ok_or_else(|| error("target signal"))?;
+        if want.activeSize != got.activeSize {
+            return Err(error(&format!("signal resolution: expected {}x{}, got {}x{}",
+                want.activeSize.cx, want.activeSize.cy, got.activeSize.cx, got.activeSize.cy)));
+        }
+        if want.scanLineOrdering != got.scanLineOrdering {
+            return Err(error(&format!("scan order: expected {}, got {}", want.scanLineOrdering.0, got.scanLineOrdering.0)));
+        }
+        if !same_refresh(want.vSyncFreq, got.vSyncFreq) {
+            return Err(rate_error("signal refresh rate", want.vSyncFreq, got.vSyncFreq));
         }
     }
     if let Some(q) = now.iter().find(|q| !expected.iter().any(|p| same_target(p,q)) && !virtual_output(q, managed) && !is_headless_placeholder_path(q)) {

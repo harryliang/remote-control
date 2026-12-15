@@ -1,7 +1,8 @@
-//! macOS: system sound capture (ScreenCaptureKit), the host speaker's volume
-//! (CoreAudio) and the viewer's playback (the default output audio unit), with
-//! the same API as `audio/wasapi.rs`. Packets, jitter handling, codecs and
-//! the wire format are shared with Windows (`codec`, `red`, `rc_audio`).
+//! macOS: system sound capture (Core Audio Process Tap on 14.2+ with
+//! ScreenCaptureKit fallback), the host speaker's volume (CoreAudio) and the
+//! viewer's playback (the default output audio unit), with the same API as
+//! `audio/wasapi.rs`. Packets, jitter handling, codecs and the wire format are
+//! shared with Windows (`codec`, `red`, `rc_audio`).
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -105,6 +106,7 @@ unsafe extern "C" {
     fn AudioObjectSetPropertyData(obj: u32, addr: *const PropAddr, qual_size: u32, qual: *const c_void, size: u32, data: *const c_void)
     -> i32;
     fn AudioObjectHasProperty(obj: u32, addr: *const PropAddr) -> u8;
+    fn AudioObjectIsPropertySettable(obj: u32, addr: *const PropAddr, out_is_settable: *mut u8) -> i32;
 }
 
 #[link(name = "AudioToolbox", kind = "framework")]
@@ -196,12 +198,39 @@ fn write_volume(dev: u32, v: f32) -> bool {
     any
 }
 
-fn read_mute(dev: u32) -> bool {
-    get(dev, MUTE, SCOPE_OUTPUT, ELEMENT_MAIN, 0u32).is_some_and(|m| m != 0)
+fn is_settable(obj: u32, selector: u32, scope: u32, element: u32) -> bool {
+    let addr = PropAddr { selector, scope, element };
+    let mut settable = 0u8;
+    unsafe {
+        AudioObjectHasProperty(obj, &addr) != 0
+            && AudioObjectIsPropertySettable(obj, &addr, &mut settable) == 0
+            && settable != 0
+    }
+}
+
+fn supports_mute_set(dev: u32) -> bool {
+    is_settable(dev, MUTE, SCOPE_OUTPUT, ELEMENT_MAIN)
+        || (1..=2).any(|e| is_settable(dev, MUTE, SCOPE_OUTPUT, e))
+}
+
+fn read_mute(dev: u32) -> Option<bool> {
+    if let Some(m) = get(dev, MUTE, SCOPE_OUTPUT, ELEMENT_MAIN, 0u32) {
+        return Some(m != 0);
+    }
+    let ch: Vec<bool> = (1..=2).filter_map(|e| get(dev, MUTE, SCOPE_OUTPUT, e, 0u32).map(|m| m != 0)).collect();
+    (!ch.is_empty()).then(|| ch.iter().all(|&m| m))
 }
 
 fn write_mute(dev: u32, on: bool) -> bool {
-    set(dev, MUTE, SCOPE_OUTPUT, ELEMENT_MAIN, on as u32)
+    let v = on as u32;
+    if is_settable(dev, MUTE, SCOPE_OUTPUT, ELEMENT_MAIN) {
+        return set(dev, MUTE, SCOPE_OUTPUT, ELEMENT_MAIN, v);
+    }
+    let settable: Vec<u32> = (1..=2).filter(|&e| is_settable(dev, MUTE, SCOPE_OUTPUT, e)).collect();
+    if settable.len() != 2 {
+        return false;
+    }
+    settable.into_iter().all(|e| set(dev, MUTE, SCOPE_OUTPUT, e, v))
 }
 
 fn normalize_host_target(target: u8) -> u8 {
@@ -236,6 +265,10 @@ impl HostVolumeGuard {
     pub fn invalidate_applied(&mut self) {
         self.last_applied = None;
         self.apply_failed = false;
+    }
+
+    pub fn is_output_silenced(&self) -> bool {
+        self.last_reported.is_some_and(|(vol, muted)| muted || vol == 0)
     }
 
     pub fn set_target(&mut self, target: u8) -> Option<(u8, bool)> {
@@ -282,8 +315,13 @@ impl HostVolumeGuard {
             write_mute(dev, true) || write_volume(dev, 0.0)
         } else {
             let v = write_volume(dev, pct_to_scalar(target));
-            write_mute(dev, false);
-            v
+            let can_mute = supports_mute_set(dev);
+            let unmute_ok = if can_mute {
+                write_mute(dev, false)
+            } else {
+                read_mute(dev) != Some(true)
+            };
+            (v || (can_mute && read_volume(dev).is_none())) && unmute_ok
         };
         if !ok {
             self.apply_failed = true;
@@ -296,8 +334,13 @@ impl HostVolumeGuard {
 
     fn sample_state(&mut self) -> Option<(u8, bool)> {
         let dev = default_output_device()?;
-        let scalar = read_volume(dev)?;
-        let state = (scalar_to_pct(scalar), read_mute(dev));
+        let vol = read_volume(dev).map(scalar_to_pct);
+        let mute = read_mute(dev);
+        let state = match (vol, mute) {
+            (Some(v), m) => (v, m.unwrap_or(false)),
+            (None, Some(m)) => (self.last_reported.map(|(v, _)| v).unwrap_or(100), m),
+            (None, None) => return None,
+        };
         if self.last_reported == Some(state) {
             return None;
         }
@@ -349,6 +392,38 @@ pub enum CaptureEvent<'a> {
     HostState { volume: u8, muted: bool },
 }
 
+enum CaptureGuard {
+    Tap(crate::mactap::Capture),
+    Sck(crate::macsck::Capture),
+}
+
+impl CaptureGuard {
+    fn is_tap(&self) -> bool {
+        matches!(self, Self::Tap(_))
+    }
+
+    fn stopped(&self) -> bool {
+        match self {
+            Self::Tap(c) => c.stopped(),
+            Self::Sck(c) => c.stopped(),
+        }
+    }
+
+    fn tap_callbacks(&self) -> Option<u64> {
+        match self {
+            Self::Tap(c) => Some(c.callbacks_seen()),
+            Self::Sck(_) => None,
+        }
+    }
+}
+
+/// Keeps ScreenCaptureKit active while the host speaker is audible until
+/// Core Audio Process Tap is actually needed (speaker muted or volume == 0)
+/// or has already proven it can deliver non-silent audio in this session.
+fn should_use_tap(tap_disabled: bool, tap_verified: bool, host_silenced: bool) -> bool {
+    !tap_disabled && (tap_verified || host_silenced)
+}
+
 pub struct CaptureLoop;
 
 impl CaptureLoop {
@@ -374,6 +449,10 @@ impl CaptureLoop {
         let mut seq: u16 = 0;
         let mut last_idle_poll = Instant::now();
         let mut failures = 0u32;
+        let mut tap_fallback_logged = false;
+        let mut tap_disabled = false;
+        let mut tap_verified = false;
+        let mut tap_stops = 0u32;
 
         while !shared.stop.load(Ordering::Relaxed) {
             let cur_gen = shared.host_volume_gen.load(Ordering::Relaxed);
@@ -401,33 +480,59 @@ impl CaptureLoop {
 
             let cur_lossless = shared.lossless.load(Ordering::Relaxed);
             let cur_max_rate = shared.max_rate_hz.load(Ordering::Relaxed);
-            let target_rate = if cur_lossless { effective_lossless_rate(CAPTURE_RATE, cur_max_rate) } else { SAMPLE_RATE };
 
             let (tx, rx) = mpsc::sync_channel::<crate::macsck::Sound>(64);
-            let cap = match crate::macsck::Capture::sound(Box::new(move |s| {
-                let _ = tx.try_send(s);
-            })) {
-                Ok(c) => c,
-                Err(e) => {
-                    failures += 1;
-                    if failures == 1 || failures % 30 == 0 {
-                        log!("audio capture: {e:#}");
+            let want_tap = should_use_tap(tap_disabled, tap_verified, vol_guard.is_output_silenced());
+            let tap_attempt = if !want_tap {
+                None
+            } else {
+                let tx_tap = tx.clone();
+                Some(crate::mactap::Capture::start(Box::new(move |s| {
+                    let _ = tx_tap.try_send(s);
+                })))
+            };
+            let (cap, cap_rate, backend) = match tap_attempt {
+                Some(Ok(c)) => {
+                    drop(tx);
+                    tap_fallback_logged = false;
+                    let rate = c.sample_rate();
+                    (CaptureGuard::Tap(c), rate, "Core Audio Process Tap")
+                }
+                tap_other => {
+                    if let Some(Err(tap_err)) = tap_other {
+                        tap_disabled = true;
+                        if !tap_fallback_logged {
+                            tap_fallback_logged = true;
+                            log!("audio capture: Core Audio Process Tap unavailable ({tap_err:#}), falling back to ScreenCaptureKit");
+                        }
                     }
-                    if failures >= 3 && !crate::macsys::can_capture_screen() {
-                        bail!("system sound needs the Screen Recording permission");
+                    match crate::macsck::Capture::sound(Box::new(move |s| {
+                        let _ = tx.try_send(s);
+                    })) {
+                        Ok(c) => (CaptureGuard::Sck(c), CAPTURE_RATE, "ScreenCaptureKit"),
+                        Err(e) => {
+                            failures += 1;
+                            if failures == 1 || failures % 30 == 0 {
+                                log!("audio capture: {e:#}");
+                            }
+                            if failures >= 3 && !crate::macsys::can_capture_screen() {
+                                bail!("system sound needs the Screen Recording permission");
+                            }
+                            std::thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
                     }
-                    std::thread::sleep(Duration::from_secs(2));
-                    continue;
                 }
             };
+            let target_rate = if cur_lossless { effective_lossless_rate(cap_rate, cur_max_rate) } else { SAMPLE_RATE };
+            let mode = if cur_lossless { "lossless PCM24" } else { "Opus" };
             failures = 0;
-            log!(
-                "audio capture: system sound {CAPTURE_RATE} Hz -> {target_rate} Hz ({})",
-                if cur_lossless { "lossless PCM24" } else { "Opus" }
-            );
+            log!("audio capture: {backend} {cap_rate} Hz -> {target_rate} Hz ({mode})");
 
             let mut last_ch = shared.channels.load(Ordering::Relaxed).clamp(1, 2);
             let mut last_dev_check = Instant::now();
+            let mut last_tap_cb = cap.tap_callbacks().unwrap_or(0);
+            let mut last_tap_cb_at = Instant::now();
             let frame_samples = if cur_lossless { (target_rate as usize / 100).max(1) } else { FRAME_SAMPLES };
             let hangover_frames = if cur_lossless { 50 } else { 25 };
             pcm_acc.clear();
@@ -444,6 +549,15 @@ impl CaptureLoop {
                     && !emit(CaptureEvent::HostState { volume, muted })
                 {
                     return Ok(());
+                }
+                let want_tap_now = should_use_tap(tap_disabled, tap_verified, vol_guard.is_output_silenced());
+                if want_tap_now != cap.is_tap() {
+                    if want_tap_now {
+                        log!("audio capture: host speaker silenced; switching to Core Audio Process Tap");
+                    } else {
+                        log!("audio capture: host speaker unmuted before Process Tap audio verified; switching back to ScreenCaptureKit");
+                    }
+                    break 'reopen;
                 }
                 if shared.lossless.load(Ordering::Relaxed) != cur_lossless {
                     break 'reopen;
@@ -469,8 +583,25 @@ impl CaptureLoop {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break 'reopen,
                 }
+                if let Some(cb) = cap.tap_callbacks() {
+                    if cb != last_tap_cb {
+                        last_tap_cb = cb;
+                        last_tap_cb_at = Instant::now();
+                    } else if last_tap_cb_at.elapsed() >= Duration::from_secs(3) {
+                        log!("audio capture: Core Audio Process Tap stalled (no callbacks for 3s); falling back to ScreenCaptureKit");
+                        tap_disabled = true;
+                        break 'reopen;
+                    }
+                }
                 if cap.stopped() {
                     log!("audio capture: the stream stopped");
+                    if cap.tap_callbacks().is_some() {
+                        tap_stops += 1;
+                        if tap_stops >= 2 {
+                            log!("audio capture: Core Audio Process Tap stopped repeatedly; falling back to ScreenCaptureKit");
+                            tap_disabled = true;
+                        }
+                    }
                     break 'reopen;
                 }
 
@@ -483,6 +614,9 @@ impl CaptureLoop {
                 while pcm_acc.len() - consumed >= frame_floats {
                     let frame = &pcm_acc[consumed..consumed + frame_floats];
                     if gate.check_hangover(frame, hangover_frames) {
+                        if cap.is_tap() {
+                            tap_verified = true;
+                        }
                         if cur_lossless {
                             encode_pcm24(frame, &mut pcm24_buf);
                             if !emit(CaptureEvent::Packet { codec: CODEC_PCM24, seq, ch, rate: target_rate, payload: &pcm24_buf }) {
@@ -1116,5 +1250,36 @@ impl Player {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_use_tap_is_on_demand_until_verified() {
+        assert!(!should_use_tap(false, false, false));
+        assert!(should_use_tap(false, false, true));
+        assert!(should_use_tap(false, true, false));
+        assert!(should_use_tap(false, true, true));
+        assert!(!should_use_tap(true, false, true));
+        assert!(!should_use_tap(true, true, false));
+        assert!(!should_use_tap(true, true, true));
+    }
+
+    #[test]
+    fn host_volume_guard_silenced_detection() {
+        let mut g = HostVolumeGuard::new();
+        assert!(!g.is_output_silenced());
+
+        g.last_reported = Some((50, false));
+        assert!(!g.is_output_silenced());
+
+        g.last_reported = Some((50, true));
+        assert!(g.is_output_silenced());
+
+        g.last_reported = Some((0, false));
+        assert!(g.is_output_silenced());
     }
 }

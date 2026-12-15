@@ -14,7 +14,7 @@
 use std::{
     cell::Cell,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -146,8 +146,6 @@ pub fn set_preview_mode() {
     PREVIEW_MODE.store(true, Ordering::Relaxed);
 }
 
-/// Posted by the keyboard hook after Ctrl+Alt+Shift+Z.
-const WM_APP_RELEASE: u32 = WM_APP + 1;
 /// The host's cursor changed.
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 /// Posted by `toggle_fullscreen()` when called off the UI thread.
@@ -158,6 +156,127 @@ const WM_APP_POINT: u32 = WM_APP + 4;
 const WM_APP_GAME_MOUSE: u32 = WM_APP + 5;
 const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
 const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
+const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
+
+// Shared registered-message and profile contract with the lobby tray.
+use crate::hotkeys::win as hotkey_win;
+const BOSS_HIDDEN_PROP: PCWSTR = w!("remote-control.boss-hidden");
+static PROFILE_HASH: OnceLock<usize> = OnceLock::new();
+
+static HOTKEY_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+static HOTKEYS: LazyLock<RwLock<crate::hotkeys::Hotkeys>> =
+    LazyLock::new(|| RwLock::new(crate::hotkeys::Hotkeys::default()));
+static BOSS_HIDDEN: AtomicBool = AtomicBool::new(false);
+static BOSS_AVAILABLE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static BOSS_SHOW: Cell<Option<(SHOW_WINDOW_CMD, bool)>> = const { Cell::new(None) };
+    static START_FULLSCREEN_AFTER_BOSS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn init_hotkeys(key: &std::path::Path) {
+    let _ = HOTKEY_PATH.set(crate::store::settings_path(key));
+    let _ = PROFILE_HASH.set(hotkey_win::profile_hash(key));
+    refresh_boss_available();
+    reload_hotkeys();
+}
+
+pub(super) fn refresh_boss_available() {
+    let available = PROFILE_HASH
+        .get()
+        .copied()
+        .is_some_and(|hash| hotkey_win::find_tray_window(hash).is_some());
+    BOSS_AVAILABLE.store(available, Ordering::Relaxed);
+}
+
+pub(crate) fn boss_available() -> bool {
+    BOSS_AVAILABLE.load(Ordering::Relaxed)
+}
+
+fn reload_hotkeys() {
+    refresh_boss_available();
+    if let Some(path) = HOTKEY_PATH.get() {
+        let next = crate::store::Settings::load(path).hotkeys;
+        *HOTKEYS.write().unwrap() = next;
+        crate::toolbar::refresh();
+    }
+}
+
+pub(crate) fn viewer_hotkeys() -> crate::hotkeys::Hotkeys {
+    *HOTKEYS.read().unwrap()
+}
+
+pub(crate) fn boss_hidden() -> bool {
+    BOSS_HIDDEN.load(Ordering::Relaxed)
+}
+
+fn starting_boss_hidden() -> bool {
+    let hash = PROFILE_HASH.get().copied().unwrap_or_default();
+    let hidden = |hwnd| unsafe { !GetPropW(hwnd, BOSS_HIDDEN_PROP).is_invalid() };
+    if let Some(tray) = hotkey_win::find_tray_window(hash) {
+        return hidden(tray);
+    }
+    let parent = HWND(parent_hwnd() as *mut _);
+    hotkey_win::window_matches_profile(parent, hash) && hidden(parent)
+}
+
+fn ask_tray_to_toggle_boss() {
+    let hash = PROFILE_HASH.get().copied().unwrap_or_default();
+    let msg = hotkey_win::wm_boss_toggle();
+    if msg != 0 && let Some(tray) = hotkey_win::find_tray_window(hash)
+        && let Err(err) = unsafe { PostMessageW(Some(tray), msg, WPARAM(0), LPARAM(hash as isize)) }
+    {
+        log!("boss shortcut: could not notify the lobby tray: {err}");
+    }
+}
+
+fn set_boss_window_prop(hwnd: HWND, hidden: bool) {
+    unsafe {
+        if hidden {
+            if let Err(err) = SetPropW(hwnd, BOSS_HIDDEN_PROP, Some(windows::Win32::Foundation::HANDLE(1 as *mut _))) {
+                log!("boss window state: {err}");
+            }
+        } else {
+            let _ = RemovePropW(hwnd, BOSS_HIDDEN_PROP);
+        }
+    }
+}
+
+fn sync_boss_window(hwnd: HWND, hidden: bool) {
+    if BOSS_HIDDEN.swap(hidden, Ordering::Relaxed) == hidden {
+        return;
+    }
+    set_boss_window_prop(hwnd, hidden);
+    if hidden {
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            let command = if unsafe { IsIconic(hwnd).as_bool() } { SW_SHOWMINNOACTIVE } else { SW_SHOWNA };
+            BOSS_SHOW.set(Some((command, unsafe { GetForegroundWindow() == hwnd })));
+            release_on_focus_loss();
+            remove_hook();
+            release_mouse_capture();
+            game_mouse::manual_release();
+            crate::toolbar::dismiss();
+            crate::audio::config::set_boss_muted(true);
+            unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+        } else {
+            crate::audio::config::set_boss_muted(true);
+        }
+    } else {
+        crate::audio::config::set_boss_muted(false);
+        if let Some((command, focus)) = BOSS_SHOW.take() {
+            unsafe {
+                let _ = ShowWindow(hwnd, command);
+                if START_FULLSCREEN_AFTER_BOSS.take() {
+                    toggle_fullscreen_on_ui(hwnd);
+                }
+                if focus && command != SW_SHOWMINNOACTIVE {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    }
+    crate::toolbar::refresh();
+}
+
 
 pub fn mark_frame_shown() {
     HAS_FRAME.store(true, Ordering::Release);
@@ -314,6 +433,10 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         )?;
         WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
         init_window_props(hwnd);
+        if let Some(&hash) = PROFILE_HASH.get() {
+            hotkey_win::set_window_profile(hwnd, hash);
+            reload_hotkeys();
+        }
         let pic = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             pic_class,
@@ -340,13 +463,23 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         // long after the user asked for it: take the front only while that
         // window still has it, and otherwise appear without taking it away from
         // whatever the user is doing by then.
-        let parent = parent_hwnd();
-        if parent != 0 && GetForegroundWindow() != HWND(parent as *mut _) {
-            show_quietly(hwnd, start_maximized);
-        } else {
-            bring_to_foreground(hwnd, start_maximized);
+        let starts_hidden = starting_boss_hidden();
+        if starts_hidden {
+            BOSS_HIDDEN.store(true, Ordering::Relaxed);
+            set_boss_window_prop(hwnd, true);
+            START_FULLSCREEN_AFTER_BOSS.set(start_fullscreen);
+            BOSS_SHOW.set(Some((if start_maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNA }, false)));
+            crate::audio::config::set_boss_muted(true);
         }
-        if start_fullscreen {
+        let parent = parent_hwnd();
+        if !starts_hidden {
+            if parent != 0 && GetForegroundWindow() != HWND(parent as *mut _) {
+                show_quietly(hwnd, start_maximized);
+            } else {
+                bring_to_foreground(hwnd, start_maximized);
+            }
+        }
+        if start_fullscreen && !starts_hidden {
             toggle_fullscreen_on_ui(hwnd);
         }
         Ok(pic)

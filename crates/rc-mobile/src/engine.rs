@@ -137,7 +137,7 @@ struct PeerState {
     redial_gen: u64,
     wake: Arc<Notify>,
     running: bool,
-    /// Failed dials in a row; sets the redial wait (`net_util::redial_backoff`).
+    /// Failed dials in a row; sets the redial wait (`rc_node::peer_book::redial_wait`).
     fails: u32,
     /// The open meet connection (its `stable_id`) and when `keep_loop` first saw it.
     main_since: Option<(usize, Instant)>,
@@ -417,13 +417,45 @@ impl Default for AudioEngineState {
 
 impl AudioEngineState {
     fn display_host_volume(&self) -> u8 {
-        if self.host_volume <= 100 {
-            self.host_volume
-        } else if self.reported_host_muted == Some(true) {
+        if self.reported_host_muted == Some(true) {
             0
+        } else if self.host_volume <= 100 {
+            self.host_volume
         } else {
             self.reported_host_vol.unwrap_or(100).min(100)
         }
+    }
+
+    fn set_host_volume_target(&mut self, vol: u8) {
+        self.reported_host_muted = None;
+        self.host_volume = vol;
+        if vol > 0 {
+            self.last_nonzero_host_vol = vol;
+        }
+    }
+
+    fn on_host_audio_state(&mut self, volume: u8, muted: bool) -> bool {
+        if self.host_vol_dragging
+            || self.last_host_vol_cmd_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+        {
+            return false;
+        }
+        let prev_display = self.display_host_volume();
+        let prev_last_nz = self.last_nonzero_host_vol;
+        let vol = volume.min(100);
+        self.reported_host_vol = Some(vol);
+        self.reported_host_muted = Some(muted);
+        if vol > 0 {
+            self.last_nonzero_host_vol = vol;
+        }
+        if !muted && self.host_volume <= 100 {
+            self.host_volume = vol;
+        }
+        let changed = self.display_host_volume() != prev_display;
+        if changed {
+            self.last_host_vol_sent_val = None;
+        }
+        changed || self.last_nonzero_host_vol != prev_last_nz
     }
 
     fn is_host_muted(&self) -> bool {
@@ -448,6 +480,10 @@ impl AudioEngineState {
     fn to_cfg(&self) -> AudioCfg {
         let mut cfg = self.to_pref().to_cfg(self.device_max_rate_hz);
         cfg.enabled = self.playback_enabled();
+        // Keep the saved target, but don't unmute the host on reconnect or a stream edit.
+        if self.reported_host_muted == Some(true) {
+            cfg.host_volume = HOST_VOL_UNCHANGED;
+        }
         cfg
     }
 
@@ -1330,40 +1366,13 @@ impl Engine {
                 }
             }),
             on_host_audio_state: Arc::new(move |volume, muted| {
-                let vol = volume.min(100);
                 let json = {
                     let mut a = inner_host_audio.audio.lock().unwrap();
                     if a.session_token != session_token || a.device_id.is_none() {
                         return;
                     }
-                    let prev_display = a.display_host_volume();
-                    let prev_muted = a.is_host_muted();
-                    let prev_last_nz = a.last_nonzero_host_vol;
-
-                    a.reported_host_vol = Some(vol);
-                    a.reported_host_muted = Some(muted);
-                    let can_sync = !a.host_vol_dragging
-                        && a.last_host_vol_cmd_at
-                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
-                    if can_sync {
-                        if vol > 0 {
-                            a.last_nonzero_host_vol = vol;
-                        }
-                        if a.host_volume <= 100 {
-                            let effective = if muted { 0 } else { vol };
-                            if a.host_volume != effective {
-                                a.last_host_vol_sent_val = None;
-                            }
-                            a.host_volume = effective;
-                        }
-                        if a.display_host_volume() != prev_display
-                            || a.is_host_muted() != prev_muted
-                            || a.last_nonzero_host_vol != prev_last_nz
-                        {
-                            serde_json::to_string(&a.to_json()).ok()
-                        } else {
-                            None
-                        }
+                    if a.on_host_audio_state(volume, muted) {
+                        serde_json::to_string(&a.to_json()).ok()
                     } else {
                         None
                     }
@@ -1632,10 +1641,7 @@ impl Engine {
             let prev_muted = a.is_host_muted();
             let prev_last_nz = a.last_nonzero_host_vol;
 
-            a.host_volume = vol;
-            if vol > 0 {
-                a.last_nonzero_host_vol = vol;
-            }
+            a.set_host_volume_target(vol);
             a.host_vol_dragging = !commit;
             a.last_host_vol_cmd_at = Some(now);
 
@@ -1687,9 +1693,10 @@ impl Engine {
             let cur = a.display_host_volume();
             if cur > 0 {
                 a.last_nonzero_host_vol = cur;
-                a.host_volume = 0;
+                a.set_host_volume_target(0);
             } else {
-                a.host_volume = a.last_nonzero_host_vol.clamp(1, 100);
+                let restore = a.last_nonzero_host_vol.clamp(1, 100);
+                a.set_host_volume_target(restore);
             }
             a.host_vol_dragging = false;
             a.last_host_vol_cmd_at = Some(now);
@@ -3407,7 +3414,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 p.conn = None;
                             }
                             p.fails = p.fails.saturating_add(1);
-                            net_util::redial_backoff(p.fails)
+                            rc_node::peer_book::redial_wait(p.fails)
                         };
                         emit_devices(&inner);
                         // LAN discovery, an incoming hello, a tap, the app coming
@@ -3541,7 +3548,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                 let path = (conn.stable_id(), path_kind);
                 if rtt_ms > 240.0 && settled_path != Some(path) {
                     settled_path = Some(path);
-                    spawn_rtt_settle(conn.clone());
+                    tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                 }
 
                 // Warmup ticks: poll every 500 ms for the first 4 s (8 rounds), then every 2 s.
@@ -3587,7 +3594,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                             let direct_now = net_util::direct_addr(&conn);
                             if sample.is_some_and(|(_, _, rtt)| rtt > 280.0) && last_settle.elapsed() >= Duration::from_secs(15) {
                                 last_settle = Instant::now();
-                                spawn_rtt_settle(conn.clone());
+                                tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
                             }
                             let own_now = own_map_urls(&inner);
                             let mut changed = false;
@@ -3690,7 +3697,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                         p.ask = Ask::None;
                         p.status = PeerStatus::Refused(rc_node::peer_book::refusal_text(reason).into());
                         p.fails = p.fails.saturating_add(1);
-                        Some(net_util::redial_backoff(p.fails).max(Duration::from_secs(8)))
+                        Some(rc_node::peer_book::redial_wait(p.fails).max(Duration::from_secs(8)))
                     }
                 };
                 if let Some(msg) = notice {
@@ -3718,7 +3725,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                         p.file_peer_offline();
                     }
                     p.fails = p.fails.saturating_add(1);
-                    net_util::redial_backoff(p.fails)
+                    rc_node::peer_book::redial_wait(p.fails)
                 };
                 emit_devices(&inner);
                 tokio::select! {
@@ -3736,30 +3743,6 @@ async fn meet_ask(conn: &Connection, hi: &Msg) -> Result<Msg> {
     let _ = send.finish();
     let msg = tokio::time::timeout(MEET_TIMEOUT, read_msg(&mut recv)).await??;
     Ok(msg)
-}
-
-fn spawn_rtt_settle(conn: Connection) {
-    tokio::spawn(async move {
-        let (_, start_rtt) = net_util::selected_path(&conn);
-        for step in 0..16u8 {
-            if conn.close_reason().is_some() {
-                break;
-            }
-            if conn.send_datagram(bytes::Bytes::from_static(&[0])).is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            let _ = conn.send_datagram(bytes::Bytes::from_static(&[0]));
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let (_, rtt) = net_util::selected_path(&conn);
-            if step >= 4 && rtt > 0.0 && rtt <= 240.0 {
-                break;
-            }
-            if step >= 8 && start_rtt > 0.0 && rtt >= start_rtt * 0.85 {
-                break;
-            }
-        }
-    });
 }
 
 fn emit_devices(inner: &Arc<Inner>) {
@@ -4113,6 +4096,40 @@ mod keep_tests {
     }
 
     #[test]
+    fn muted_host_report_is_not_a_mute_or_unmute_command() {
+        let mut st = AudioEngineState {
+            host_volume: 42,
+            last_host_vol_sent_val: Some(42),
+            ..Default::default()
+        };
+        assert!(st.on_host_audio_state(73, true));
+        assert_eq!(st.to_json().host_volume, 0);
+        assert_eq!(st.to_json().host_last_nonzero_vol, 73);
+        assert_eq!(st.last_host_vol_sent_val, None);
+        assert!(!st.on_host_audio_state(73, true));
+        st.lossless = true;
+        assert_eq!(st.to_pref().host_volume, 42);
+        assert_eq!(st.to_cfg().host_volume, HOST_VOL_UNCHANGED);
+        assert!(st.on_host_audio_state(68, false));
+        assert_eq!(st.to_json().host_volume, 68);
+        assert_eq!(st.to_cfg().host_volume, 68);
+        assert!(st.on_host_audio_state(68, true));
+        st.set_host_volume_target(42);
+        st.host_vol_dragging = true;
+        assert!(!st.on_host_audio_state(68, true));
+        assert_eq!(st.to_json().host_volume, 42);
+        assert_eq!(st.to_cfg().host_volume, 42);
+
+        let mut unset = AudioEngineState::default();
+        assert!(unset.on_host_audio_state(51, true));
+        assert_eq!(unset.to_json().host_volume, 0);
+        assert!(unset.on_host_audio_state(51, false));
+        assert_eq!(unset.to_json().host_volume, 51);
+        assert_eq!(unset.to_pref().host_volume, HOST_VOL_UNCHANGED);
+        assert_eq!(unset.to_cfg().host_volume, HOST_VOL_UNCHANGED);
+    }
+
+    #[test]
     fn display_host_volume_handles_unchanged_reported_and_explicit() {
         let mut st = AudioEngineState::default();
         assert_eq!(st.display_host_volume(), 100);
@@ -4127,12 +4144,12 @@ mod keep_tests {
         assert_eq!(st.display_host_volume(), 0);
         assert!(st.is_host_muted());
 
-        st.host_volume = 40;
+        st.set_host_volume_target(40);
         assert_eq!(st.display_host_volume(), 40);
         assert!(!st.is_host_muted());
         assert_eq!(st.to_cfg().host_volume, 40);
 
-        st.host_volume = 0;
+        st.set_host_volume_target(0);
         assert_eq!(st.display_host_volume(), 0);
         assert!(st.is_host_muted());
         assert_eq!(st.to_cfg().host_volume, 0);

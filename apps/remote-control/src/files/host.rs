@@ -162,6 +162,7 @@ impl Outbox {
         Ok(())
     }
 
+    #[cfg(feature = "desktop")]
     fn add(&mut self, peer: EndpointId, paths: &[PathBuf], transient: bool) -> Result<()> {
         let entries = paths.iter().map(|path| {
             ensure!(!path.is_dir(), "仅在线电脑支持发送文件夹");
@@ -171,6 +172,7 @@ impl Outbox {
         self.insert(peer, entries, transient, transient)
     }
 
+    #[cfg(feature = "desktop")]
     fn insert(&mut self, peer: EndpointId, entries: impl ExactSizeIterator<Item = Result<Body>>,
               transient: bool, volatile: bool) -> Result<()> {
         let count = self.items.iter().filter(|p| p.peer == peer).count();

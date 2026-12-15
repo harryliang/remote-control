@@ -51,6 +51,9 @@ pub fn devices_path(key: &Path) -> PathBuf {
     key.with_file_name("devices.txt")
 }
 
+#[path = "hotkeys.rs"]
+pub(crate) mod hotkeys;
+
 pub fn settings_path(key: &Path) -> PathBuf {
     key.with_file_name("settings.txt")
 }
@@ -418,6 +421,7 @@ pub struct Settings {
     /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
     pub cmd_as_ctrl: bool,
     pub file_save_dir: Option<String>,
+    pub(crate) hotkeys: hotkeys::Hotkeys,
 }
 
 impl Default for Settings {
@@ -440,6 +444,7 @@ impl Default for Settings {
             ai_admin: true,
             cmd_as_ctrl: false,
             file_save_dir: None,
+            hotkeys: hotkeys::Hotkeys::default(),
         }
     }
 }
@@ -450,6 +455,7 @@ impl Settings {
         // A relay another computer gave this one (older versions): not this
         // computer's own, so it goes; paste the relay's code to use it.
         let mut given: Vec<Vec<RelayUrl>> = Vec::new();
+        let mut hotkey_values = hotkeys::Action::ALL.map(|a| Ok(s.hotkeys.get(a)));
         if let Ok(text) = std::fs::read_to_string(path) {
             for line in text.lines() {
                 match line.split_once('=') {
@@ -482,9 +488,20 @@ impl Settings {
                     Some(("file_save_dir", v)) if !v.contains(['\t', '\r', '\0']) && Path::new(v).is_absolute() => {
                         s.file_save_dir = Some(v.to_owned());
                     }
+                    Some((key, value)) if key.starts_with("hk_") => {
+                        if let Some(action) = hotkeys::Action::ALL.into_iter().find(|a| a.setting() == key) {
+                            hotkey_values[action as usize] = hotkeys::Hotkeys::parse_value(value);
+                        }
+                    }
                     _ => {}
                 }
             }
+        }
+        let [a, b, c, d, e] = hotkey_values;
+        let parsed = (|| hotkeys::Hotkeys::new([a?, b?, c?, d?, e?]))();
+        match parsed {
+            Ok(keys) => s.hotkeys = keys,
+            Err(err) => crate::log!("invalid hotkeys in {}: {err}; using defaults", path.display()),
         }
         s.relays.retain(|r| !given.contains(r));
         s
@@ -516,7 +533,24 @@ impl Settings {
             anyhow::ensure!(!dir.contains(['\t', '\r', '\n', '\0']), "invalid file save directory");
             text += &format!("file_save_dir={dir}\n");
         }
+        let defaults = hotkeys::Hotkeys::default();
+        for action in hotkeys::Action::ALL {
+            let value = self.hotkeys.get(action);
+            if value != defaults.get(action) {
+                let value = value.map_or_else(|| "-".to_owned(), |h| h.to_string());
+                text += &format!("{}={value}\n", action.setting());
+            }
+        }
         write_atomic(path, text.as_bytes())
+    }
+
+    #[cfg(all(windows, win_mac_desktop))]
+    pub(crate) fn save_hotkeys(&mut self, path: &Path, keys: hotkeys::Hotkeys) -> Result<()> {
+        let mut next = self.clone();
+        next.hotkeys = keys;
+        next.save(path)?;
+        *self = next;
+        Ok(())
     }
 
     /// The name other devices see: the one set here, else the computer name.
@@ -720,6 +754,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(windows, win_mac_desktop))]
+    fn hotkeys_failed_save_preserves_current_snapshot() {
+        let dir = temp("hotkey-save");
+        let path = settings_path(&dir.join("device.key"));
+        let mut settings = Settings { name: "fixture".into(), ..Settings::default() };
+        let keys = settings.hotkeys.with(hotkeys::Action::Quit, None).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(settings.save_hotkeys(&path, keys).is_err());
+        assert_eq!(settings.hotkeys, hotkeys::Hotkeys::default());
+        std::fs::remove_dir(&path).unwrap();
+        settings.save_hotkeys(&path, keys).unwrap();
+        assert_eq!(Settings::load(&path), settings);
+        assert_eq!(settings.hotkeys, keys);
+        std::fs::write(&path, "hk_boss=-\nhk_fullscreen=F11\nhk_quit=F11\n").unwrap();
+        assert_eq!(Settings::load(&path).hotkeys, hotkeys::Hotkeys::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn settings_defaults_and_round_trip() {
         let dir = temp("set");
         let p = settings_path(&dir.join("device.key"));
@@ -762,6 +815,9 @@ mod tests {
             ai_admin: false,
             cmd_as_ctrl: true,
             file_save_dir: Some(if cfg!(windows) { "D:/收到的文件/Receipts=2026" } else { "/tmp/收到的文件/Receipts=2026" }.into()),
+            hotkeys: hotkeys::Hotkeys::default()
+                .with(hotkeys::Action::Boss, None).unwrap()
+                .with(hotkeys::Action::Fullscreen, Some("F11".parse().unwrap())).unwrap(),
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);

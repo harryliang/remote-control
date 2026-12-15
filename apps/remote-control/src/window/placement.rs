@@ -349,10 +349,11 @@ pub fn toggle_fullscreen() {
 
 pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
     let before = PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let visible = if super::boss_hidden() { WINDOW_STYLE(0) } else { WS_VISIBLE };
     unsafe {
         match before {
             Some(wp) => {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | visible).0 as isize);
                 let _ = SetWindowPlacement(hwnd, &wp);
                 let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
                 log!("full screen off");
@@ -364,7 +365,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
                 let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
                 let r = mi.rcMonitor;
                 *PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()) = Some(wp);
-                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | visible).0 as isize);
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOP),

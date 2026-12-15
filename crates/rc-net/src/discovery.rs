@@ -297,15 +297,6 @@ async fn scan_ranked_ifaces_port(
     Ok(found.into_values().map(|(_, f)| f).collect())
 }
 
-/// Broadcast a LAN discovery query to `targets` (plus `255.255.255.255`) and collect replies for `wait`.
-pub async fn scan_targets(
-    wait: Duration,
-    me: &PublicKey,
-    extra_broadcasts: &[Ipv4Addr],
-) -> Result<Vec<Found>> {
-    scan_ifaces(wait, me, &[], extra_broadcasts).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

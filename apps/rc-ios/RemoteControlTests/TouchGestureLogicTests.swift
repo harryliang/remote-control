@@ -862,6 +862,12 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 320))
         // Second click hits the exact anchored coordinate (300, 400) for a clean Windows double-click
         XCTAssertEqual(host.events, ["rippleL", "to(300,400)", "L:down", "L:up", "relMod"])
+        host.events.removeAll()
+
+        // Tap 3 lands 350ms later (within 400ms window) and still keeps the same anchor
+        ctrl.onFirstDown(pos: CGPoint(x: 315, y: 408), nowMs: 670)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 710))
+        XCTAssertEqual(host.events, ["rippleL", "to(300,400)", "L:down", "L:up", "relMod"])
     }
 
     func testDirectDoubleTapThenDragStartsFromAnchoredTarget() {

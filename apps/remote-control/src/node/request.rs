@@ -215,6 +215,12 @@ impl Node {
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
+            #[cfg(all(windows, win_mac_desktop))]
+            "hotkeys" if f.len() == 1 => Ok(self.sh.st.lock().unwrap().settings.hotkeys.ipc_fields()),
+            #[cfg(all(windows, win_mac_desktop))]
+            "set-hotkeys" => crate::hotkeys::Hotkeys::parse_fields(&f[1..])
+                .map_err(|err| anyhow!(err))
+                .and_then(|keys| self.sh.set_hotkeys(keys)),
             "set-file-save-dir" => {
                 let path = f.get(1).copied().unwrap_or("");
                 if f.len() > 2 || path.contains(['\r', '\n', '\0'])

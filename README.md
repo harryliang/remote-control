@@ -236,7 +236,7 @@ pause
 
 - **Windows 与 Android**：在 **「设置 → 检查更新」** 或运行 `remote-control update` 手动升级（GitHub + CNB 双源）。
 - **macOS、Linux 与 iOS（测试版）**：macOS 与 Linux 暂未支持自动更新与 CNB 同步，需从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 手动下载升级（Linux `.deb` 可通过包管理器覆盖安装）；iOS 需重新自签安装。
-- AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3226554)。
+- AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [QQ 群](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3226554)。
 
 ## 代码签名政策（Code signing policy）
 

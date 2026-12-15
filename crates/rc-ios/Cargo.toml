@@ -19,3 +19,4 @@ serde_json = "1"
 # fixes that.
 [target.'cfg(target_os = "ios")'.dependencies]
 libc = "=0.2.189"
+tracing = { version = "0.1", features = ["release_max_level_off"] }

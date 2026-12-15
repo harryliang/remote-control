@@ -74,7 +74,6 @@ unsafe extern "C" {
     fn CGEventSetDoubleValueField(e: CGEventRef, field: u32, v: f64);
     fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
     fn CGEventPost(tap: u32, e: CGEventRef);
-    fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]

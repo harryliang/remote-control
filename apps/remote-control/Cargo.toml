@@ -43,7 +43,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 # The lobby: egui + winit + our own D3D11 renderer (`DXGI_SWAP_EFFECT_SEQUENTIAL`)
 # so DWM synchronizes window resize frames atomically with zero stretch/gap; 0.36+ needs Rust 1.95.
 egui = { version = "0.35", default-features = false, features = [], optional = true }
-egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "links"], optional = true }
+egui-winit = { version = "0.35", default-features = false, features = [], optional = true }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"], optional = true }
 getrandom = "0.4"
 # unstable-custom-transports: only for `path_selector` (see `net::Prefer`).
@@ -79,6 +79,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "links"], optional = true }
 ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "clipboard"], optional = true }
 pipewire = { version = "=0.10.1", features = ["v0_3_65"], optional = true }
 zbus = { version = "=6.6.0", default-features = false, features = ["tokio"], optional = true }
@@ -98,7 +99,6 @@ vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
 windows-service = "0.8"
 # `#[implement]` (the clipboard's file data object) names this crate.
 windows-core = "0.62"
-winreg = "0.55"
 # The same patched netdev used by netwatch; this path only reads addresses.
 netdev_snapshot = { package = "netdev", version = "0.46.3", default-features = false }
 

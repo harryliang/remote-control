@@ -610,6 +610,8 @@ pub fn run(a: ViewArgs) -> Result<()> {
     crate::theme::init_from_key(&key);
     #[cfg(target_os = "macos")]
     crate::macviewer::init_keys(crate::store::settings_path(&key));
+    #[cfg(windows)]
+    window::init_hotkeys(&key);
     let r = run_inner(&a);
     if let Err(e) = &r {
         status(&format!("failed\t{e:#}"));

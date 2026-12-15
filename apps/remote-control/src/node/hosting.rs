@@ -28,6 +28,13 @@ pub(super) fn can_register(st: &St, device: EndpointId) -> bool {
     })
 }
 
+/// A locally approved desktop keeps the viewer's requested mode. The separate
+/// auto-accept grant is still required for host maintenance.
+#[cfg(feature = "desktop")]
+pub(super) fn admitted_desktop(hello: host::Hello, auto_accept: bool) -> (host::Hello, bool) {
+    (hello, auto_accept)
+}
+
 #[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
 pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
@@ -64,9 +71,9 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             return;
         }
     };
-    let mut hello = hello.0;
-    // A viewer may ask for less access, never more than the host granted.
-    hello.vdisplay.read_only |= !auto_accept;
+    let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
+    #[cfg(linux_desktop)]
+    let _ = allow_privacy;
     #[cfg(linux_desktop)]
     let paired;
     #[cfg(win_mac_desktop)]
@@ -113,7 +120,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         name.clone(),
         sh.vdisplay.clone(),
         sh.privacy.clone(),
-        auto_accept,
+        allow_privacy,
         floor,
     )
     .await;

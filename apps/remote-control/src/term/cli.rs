@@ -119,16 +119,6 @@ pub fn truncate_output(bytes: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
     (out, true)
 }
 
-/// `remote-control exec` with default options (kept for backward compatibility).
-#[allow(dead_code)]
-pub fn exec(device: &str, command: &str, cwd: Option<&str>) -> Result<i32> {
-    exec_with_opts(
-        device,
-        command,
-        ExecCliOpts { cwd: cwd.map(str::to_string), ..ExecCliOpts::default() },
-    )
-}
-
 /// `remote-control exec`: runs one command/script on `device` with full v2 agent options.
 pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<i32> {
     use std::io::IsTerminal;
@@ -341,12 +331,6 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
 pub(super) fn remote_side(s: &str) -> Option<(&str, &str)> {
     let (d, p) = s.split_once(':')?;
     (d.chars().count() > 1).then_some((d, p))
-}
-
-/// `remote-control cp` with default options.
-#[allow(dead_code)]
-pub fn cp(from: &str, to: &str) -> Result<()> {
-    cp_with_opts(from, to, CpCliOpts::default())
 }
 
 /// `remote-control cp`: one side is `device:path`. A folder goes with everything in it.

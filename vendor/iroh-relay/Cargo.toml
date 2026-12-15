@@ -70,6 +70,7 @@ metrics = ["iroh-metrics/metrics"]
 platform-verifier = ["dep:rustls-platform-verifier"]
 server = [
     "metrics",
+    "hyper/server",
     "tokio/signal",
     "tokio/rt-multi-thread",
     "dep:clap",
@@ -166,7 +167,6 @@ version = "0.1.0"
 [dependencies.hyper]
 version = "1"
 features = [
-    "server",
     "client",
     "http1",
 ]

@@ -3,9 +3,11 @@ package com.rc.android.ui
 import androidx.compose.ui.geometry.Offset
 import kotlin.math.abs
 
-internal const val GESTURE_LONG_PRESS_MS = 350L
+internal const val GESTURE_LONG_PRESS_MS = 260L
 internal const val DIRECT_LONG_PRESS_MS = 250L
 internal const val DIRECT_HOLD_DRAG_SLOP_DP = 18f
+internal const val DIRECT_DOUBLE_TAP_WINDOW_MS = 400L
+internal const val DIRECT_DOUBLE_TAP_MAX_DIST_DP = 44f
 internal const val GESTURE_LONG_PRESS_RING_DELAY_MS = 100L
 internal const val TRACKPAD_DOUBLE_TAP_WINDOW_MS = 135L
 internal const val TRACKPAD_DOUBLE_TAP_LIFT_MAX_MS = 260L
@@ -114,7 +116,7 @@ internal class TrackpadGestureController(
     /** Remaining ms until single-finger long-press fires, or null if no timer applies. */
     fun longPressRemainingMs(nowMs: Long): Long? {
         if (mode != PadGesture.Pending) return null
-        return (longPressTimeoutMs - (nowMs - downTime)).coerceAtLeast(1L)
+        return (longPressTimeoutMs - (nowMs - downTime)).coerceAtLeast(0L)
     }
 
     fun flushPendingTap() {
@@ -180,6 +182,11 @@ internal class TrackpadGestureController(
         mode = PadGesture.LongPressed
         callbacks.onLongPressRightBuzz()
         callbacks.onRippleAtCursor(isRight = true)
+        val (cx, cy) = callbacks.currentCursor()
+        callbacks.sendMouseMove(cx, cy)
+        callbacks.sendMouseButton(1, true)
+        callbacks.sendMouseButton(1, false)
+        callbacks.onReleaseModifiers()
     }
 
     /**
@@ -220,8 +227,7 @@ internal class TrackpadGestureController(
                 PadGesture.Pending,
                 PadGesture.TrackpadMove,
                 PadGesture.TapDragArmed,
-                PadGesture.Dragging,
-                PadGesture.LongPressed -> {
+                PadGesture.Dragging -> {
                     mode = PadGesture.TwoPending
                     multiDownMs = nowMs
                     multiStartCentroid = centroid
@@ -275,7 +281,7 @@ internal class TrackpadGestureController(
                     prevPinchSpan = span
                     prevScrollMs = nowMs
                 }
-                PadGesture.ThreePending, PadGesture.Done -> {}
+                PadGesture.LongPressed, PadGesture.ThreePending, PadGesture.Done -> {}
             }
             return false
         }
@@ -380,11 +386,7 @@ internal class TrackpadGestureController(
                 }
             }
             PadGesture.LongPressed -> {
-                val (cx, cy) = callbacks.currentCursor()
-                callbacks.sendMouseMove(cx, cy)
-                callbacks.sendMouseButton(1, true)
-                callbacks.sendMouseButton(1, false)
-                callbacks.onReleaseModifiers()
+                // Right-click already fired immediately on timeout; lift is a clean no-op.
             }
             PadGesture.TwoPending -> {
                 if (upMs - multiDownMs <= twoFingerTapMaxMs) {
@@ -466,6 +468,8 @@ internal class DirectGestureController(
     private val densityScale: Float = 1f,
     private val holdDragSlopPx: Float = DIRECT_HOLD_DRAG_SLOP_DP * densityScale,
     private val longPressTimeoutMs: Long = DIRECT_LONG_PRESS_MS,
+    private val doubleTapWindowMs: Long = DIRECT_DOUBLE_TAP_WINDOW_MS,
+    private val doubleTapMaxDistPx: Float = DIRECT_DOUBLE_TAP_MAX_DIST_DP * maxOf(densityScale, 1f),
     private val twoFingerTapMaxMs: Long = TWO_FINGER_TAP_MAX_MS,
     private val threeFingerTapMaxMs: Long = THREE_FINGER_TAP_MAX_MS,
 ) {
@@ -475,9 +479,13 @@ internal class DirectGestureController(
         private set
 
     private var startPos = Offset.Zero
+    private var tapTargetPos = Offset.Zero
     private var prevSinglePos = Offset.Zero
     private var downMs = 0L
     private var lastDragPos = Offset.Zero
+    private var lastTapAnchorPos: Offset? = null
+    private var lastTapUpMs = 0L
+    private var isMultiTapCandidate = false
     private var multiDownMs = 0L
     private var multiStartCentroid = Offset.Zero
     private var multiStartSpan = 0f
@@ -488,7 +496,7 @@ internal class DirectGestureController(
 
     fun longPressRemainingMs(nowMs: Long): Long? {
         if (mode != DirectGesture.Pending) return null
-        return (longPressTimeoutMs - (nowMs - downMs)).coerceAtLeast(1L)
+        return (longPressTimeoutMs - (nowMs - downMs)).coerceAtLeast(0L)
     }
 
     fun onFirstDown(pos: Offset, nowMs: Long) {
@@ -501,12 +509,28 @@ internal class DirectGestureController(
         prevSpan = 0f
         prevScrollMs = nowMs
         scrollEmitter.reset()
+
+        val anchor = lastTapAnchorPos
+        if (anchor != null &&
+            nowMs >= lastTapUpMs &&
+            (nowMs - lastTapUpMs) <= doubleTapWindowMs &&
+            (pos - anchor).getDistance() <= doubleTapMaxDistPx
+        ) {
+            tapTargetPos = anchor
+            isMultiTapCandidate = true
+        } else {
+            tapTargetPos = pos
+            isMultiTapCandidate = false
+            lastTapAnchorPos = null
+        }
         mode = DirectGesture.Pending
     }
 
     fun onLongPressTimeout() {
         if (mode != DirectGesture.Pending) return
         mode = DirectGesture.Hold
+        isMultiTapCandidate = false
+        lastTapAnchorPos = null
         callbacks.onHoldBuzz()
         callbacks.onHoldArmed(startPos)
     }
@@ -520,6 +544,8 @@ internal class DirectGestureController(
         if (pressed.size >= 3) {
             clearHoldIfArmed()
             releaseDragIfHeld()
+            isMultiTapCandidate = false
+            lastTapAnchorPos = null
             val centroid = centroidOf(pressed)
             if (mode != DirectGesture.Three && mode != DirectGesture.Done) {
                 mode = DirectGesture.Three
@@ -536,6 +562,8 @@ internal class DirectGestureController(
         if (pressed.size == 2) {
             clearHoldIfArmed()
             releaseDragIfHeld()
+            isMultiTapCandidate = false
+            lastTapAnchorPos = null
             val centroid = Offset(
                 (pressed[0].x + pressed[1].x) * 0.5f,
                 (pressed[0].y + pressed[1].y) * 0.5f,
@@ -609,8 +637,11 @@ internal class DirectGestureController(
         val pos = pressed[0]
         when (mode) {
             DirectGesture.Pending -> {
-                if ((pos - startPos).getDistance() > touchSlop) {
+                val effectiveSlop = if (isMultiTapCandidate) touchSlop * 1.75f else touchSlop
+                if ((pos - startPos).getDistance() > effectiveSlop) {
                     mode = DirectGesture.Pan
+                    isMultiTapCandidate = false
+                    lastTapAnchorPos = null
                     prevSinglePos = pos
                     callbacks.onLocalPan(pos.x - startPos.x, pos.y - startPos.y)
                 }
@@ -661,16 +692,20 @@ internal class DirectGestureController(
     private fun finishOnAllUp(upMs: Long) {
         when (mode) {
             DirectGesture.Pending -> {
-                callbacks.onRipple(startPos, isRight = false)
-                callbacks.onMouseTo(startPos)
+                lastTapAnchorPos = tapTargetPos
+                lastTapUpMs = upMs
+                callbacks.onRipple(tapTargetPos, isRight = false)
+                callbacks.onMouseTo(tapTargetPos)
                 callbacks.sendMouseButton(0, true)
                 callbacks.sendMouseButton(0, false)
                 callbacks.onReleaseModifiers()
             }
             DirectGesture.Pan -> {
+                lastTapAnchorPos = null
                 // Local canvas pan only; no remote click.
             }
             DirectGesture.Drag -> {
+                lastTapAnchorPos = null
                 if (leftButtonDown) {
                     callbacks.onMouseTo(lastDragPos)
                     callbacks.sendMouseButton(0, false)
@@ -680,6 +715,7 @@ internal class DirectGestureController(
                 }
             }
             DirectGesture.Hold -> {
+                lastTapAnchorPos = null
                 callbacks.onHoldCleared()
                 callbacks.onRipple(startPos, isRight = true)
                 callbacks.onMouseTo(startPos)
@@ -688,6 +724,7 @@ internal class DirectGestureController(
                 callbacks.onReleaseModifiers()
             }
             DirectGesture.TwoPending -> {
+                lastTapAnchorPos = null
                 if (upMs - multiDownMs <= twoFingerTapMaxMs) {
                     callbacks.onHoldBuzz()
                     callbacks.onRipple(multiStartCentroid, isRight = true)
@@ -698,22 +735,32 @@ internal class DirectGestureController(
                 }
             }
             DirectGesture.Three -> {
+                lastTapAnchorPos = null
                 if (upMs - multiDownMs <= threeFingerTapMaxMs) {
                     callbacks.onThreeFingerHaptic()
                     callbacks.onToggleKeyboard()
                 }
             }
             DirectGesture.TwoScroll -> {
+                lastTapAnchorPos = null
                 scrollEmitter.emitFling(upMs - prevScrollMs, callbacks::onTwoFingerScrollFling)
             }
-            DirectGesture.TwoPinch, DirectGesture.Done -> {}
+            DirectGesture.TwoPinch, DirectGesture.Done -> {
+                lastTapAnchorPos = null
+            }
         }
+        isMultiTapCandidate = false
         mode = DirectGesture.Done
     }
 
     fun onGestureFinally() {
+        val aborted = mode != DirectGesture.Done
         clearHoldIfArmed()
         releaseDragIfHeld()
+        isMultiTapCandidate = false
+        if (aborted) {
+            lastTapAnchorPos = null
+        }
         mode = DirectGesture.Done
     }
 

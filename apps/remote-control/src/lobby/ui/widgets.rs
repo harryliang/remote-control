@@ -1532,13 +1532,6 @@ pub(super) fn menu_sep(ui: &mut egui::Ui) {
         pal().sep,
     );
 }
-/// `.menu .mhead`: what the lines under it are about.
-pub(super) fn menu_head(ui: &mut egui::Ui, text: &str) {
-    chrome_menu_motion(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.7), Sense::hover());
-    ui.painter().text(pos2(rect.left() + 10.0, rect.top() + 5.0 + 8.3), Align2::LEFT_CENTER, text, font(11.5), pal().text3);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

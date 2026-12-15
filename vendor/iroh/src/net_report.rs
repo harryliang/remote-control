@@ -172,9 +172,9 @@ impl QadConns {
         }
     }
 
-    fn current_v4(&self) -> Option<ProbeReport> {
+    fn current_v4(&self) -> Option<(ProbeReport, Instant)> {
         if let Some((_, ref conn)) = self.v4
-            && let Some(mut r) = conn.observer.get()
+            && let Some((mut r, observed_at)) = conn.observer.get()
         {
             // grab latest rtt
 
@@ -182,14 +182,14 @@ impl QadConns {
             if let Some(latency) = conn.conn.rtt(PathId::ZERO) {
                 r.latency = latency;
             }
-            return Some(ProbeReport::QadIpv4(r));
+            return Some((ProbeReport::QadIpv4(r), observed_at));
         }
         None
     }
 
-    fn current_v6(&self) -> Option<ProbeReport> {
+    fn current_v6(&self) -> Option<(ProbeReport, Instant)> {
         if let Some((_, ref conn)) = self.v6
-            && let Some(mut r) = conn.observer.get()
+            && let Some((mut r, observed_at)) = conn.observer.get()
         {
             // grab latest rtt
 
@@ -197,12 +197,12 @@ impl QadConns {
             if let Some(latency) = conn.conn.rtt(PathId::ZERO) {
                 r.latency = latency;
             }
-            return Some(ProbeReport::QadIpv6(r));
+            return Some((ProbeReport::QadIpv6(r), observed_at));
         }
         None
     }
 
-    fn watch_v4(&self) -> impl n0_future::Stream<Item = Option<QadProbeReport>> + Unpin + use<> {
+    fn watch_v4(&self) -> impl n0_future::Stream<Item = Option<QadObservation>> + Unpin + use<> {
         let watcher = self.v4.as_ref().map(|(_url, conn)| conn.observer.watch());
 
         if let Some(watcher) = watcher {
@@ -212,7 +212,7 @@ impl QadConns {
         }
     }
 
-    fn watch_v6(&self) -> impl n0_future::Stream<Item = Option<QadProbeReport>> + Unpin + use<> {
+    fn watch_v6(&self) -> impl n0_future::Stream<Item = Option<QadObservation>> + Unpin + use<> {
         let watcher = self.v6.as_ref().map(|(_url, conn)| conn.observer.watch());
         if let Some(watcher) = watcher {
             watcher.stream_updates_only().boxed()
@@ -222,12 +222,38 @@ impl QadConns {
     }
 }
 
+// Timestamp the address when QUIC reports it. A later RTT read is not a new observation.
+#[cfg(not(wasm_browser))]
+type QadObservation = (QadProbeReport, Instant);
+
 #[cfg(not(wasm_browser))]
 #[derive(Debug)]
 struct QadConn {
     conn: noq::Connection,
-    observer: Watchable<Option<QadProbeReport>>,
+    first_observed_at: Instant,
+    retry_after: Instant,
+    observer: Watchable<Option<QadObservation>>,
     _handle: AbortOnDropHandle<Option<()>>,
+}
+
+#[cfg(not(wasm_browser))]
+impl QadConn {
+    // Stable mappings need not generate watcher events. Allow two periodic
+    // report ticks before the socket's five-minute grace runs out.
+    fn refresh_due(&mut self, now: Instant) -> bool {
+        if now < self.retry_after {
+            return false;
+        }
+        if let Some((_, at)) = self.observer.get()
+            && now.saturating_duration_since(at) < Duration::from_secs(4 * 60)
+        {
+            return false;
+        }
+        // A failed refresh keeps the existing connection. Do not retry on
+        // every minor link notification in the meantime.
+        self.retry_after = now + Duration::from_secs(20);
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -362,8 +388,8 @@ impl Client {
             .await;
 
         #[cfg(not(wasm_browser))]
-        for r in reports {
-            report.update(&r);
+        for (r, observed_at) in reports {
+            report.update(&r, observed_at);
         }
 
         if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
@@ -388,16 +414,18 @@ impl Client {
                     Some(Some(r)) = qad_v4_stream.next() => {
                         #[cfg(not(wasm_browser))]
                         {
+                            let (r, observed_at) = r;
                             trace!(?r, "new report from QAD V4");
-                            report.update(&ProbeReport::QadIpv4(r));
+                            report.update(&ProbeReport::QadIpv4(r), observed_at);
                         }
                     }
 
                     Some(Some(r)) = qad_v6_stream.next() => {
                         #[cfg(not(wasm_browser))]
                         {
+                            let (r, observed_at) = r;
                             trace!(?r, "new report from QAD V6");
-                            report.update(&ProbeReport::QadIpv6(r));
+                            report.update(&ProbeReport::QadIpv6(r), observed_at);
                         }
                     }
 
@@ -408,7 +436,7 @@ impl Client {
                         match probe_res {
                             ProbeFinished::Regular(probe) => match probe {
                                 Ok(probe) => {
-                                    report.update(&probe);
+                                    report.update(&probe, Instant::now());
                                     if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
                                         trace!("have enough probe reports, aborting further probes");
                                         // shuts down the probes
@@ -431,6 +459,14 @@ impl Client {
         }
         self.add_report_history_and_set_preferred_relay(&mut report);
         debug!(
+            do_full,
+            qad_v4_age = ?report.qad_v4_observed_at.map(|at| at.elapsed()),
+            qad_v6_age = ?report.qad_v6_observed_at.map(|at| at.elapsed()),
+            mapping_varies_by_dest_ipv4 = ?report.mapping_varies_by_dest_ipv4,
+            mapping_varies_by_dest_ipv6 = ?report.mapping_varies_by_dest_ipv6,
+            "QAD observations"
+        );
+        debug!(
             ?report,
             duration = ?now.elapsed(),
             "net_report generated",
@@ -446,7 +482,7 @@ impl Client {
         enough_relays: usize,
         do_full: bool,
         shutdown_token: CancellationToken,
-    ) -> Vec<ProbeReport> {
+    ) -> Vec<(ProbeReport, Instant)> {
         use tracing::{Instrument, info_span};
 
         let Some(ref quic_client) = self.socket_state.quic_client else {
@@ -473,17 +509,18 @@ impl Client {
             }
         }
 
-        let v4_report = self.qad_conns.current_v4();
-        let v6_report = self.qad_conns.current_v6();
-        let needs_v4_probe = v4_report.is_none();
-        let needs_v6_probe = v6_report.is_some() != if_state.have_v6;
+        let now = Instant::now();
+        let needs_v4_probe = if_state.have_v4
+            && self.qad_conns.v4.as_mut().is_none_or(|(_, c)| c.refresh_due(now));
+        let needs_v6_probe = if_state.have_v6
+            && self.qad_conns.v6.as_mut().is_none_or(|(_, c)| c.refresh_due(now));
 
+        // Do not mix a stale snapshot with fresh probes when classifying NAT.
         let mut reports = Vec::new();
-
-        if let Some(report) = v4_report {
+        if !needs_v4_probe && let Some(report) = self.qad_conns.current_v4() {
             reports.push(report);
         }
-        if let Some(report) = v6_report {
+        if !needs_v6_probe && let Some(report) = self.qad_conns.current_v6() {
             reports.push(report);
         }
 
@@ -578,10 +615,12 @@ impl Client {
                                 Ok((r, conn)) => {
                                     debug!(?r, "probe report");
                                     let url = r.relay.clone();
-                                    reports.push(ProbeReport::QadIpv4(r));
+                                    reports.push((ProbeReport::QadIpv4(r), conn.first_observed_at));
                                     v4_ok += 1;
-                                    if self.qad_conns.v4.is_none() {
-                                        self.qad_conns.v4.replace((url, conn));
+                                    if v4_ok == 1 {
+                                        if let Some((_, old)) = self.qad_conns.v4.replace((url, conn)) {
+                                            old.conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+                                        }
                                     } else {
                                         conn.conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
                                     }
@@ -618,10 +657,12 @@ impl Client {
                                 Ok((r, conn)) => {
                                     debug!(?r, "probe report");
                                     let url = r.relay.clone();
-                                    reports.push(ProbeReport::QadIpv6(r));
+                                    reports.push((ProbeReport::QadIpv6(r), conn.first_observed_at));
                                     v6_ok += 1;
-                                    if self.qad_conns.v6.is_none() {
-                                        self.qad_conns.v6.replace((url, conn));
+                                    if v6_ok == 1 {
+                                        if let Some((_, old)) = self.qad_conns.v6.replace((url, conn)) {
+                                            old.conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+                                        }
                                     } else {
                                         conn.conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
                                     }
@@ -659,6 +700,13 @@ impl Client {
         v4_buf.abort_all();
         v6_buf.abort_all();
 
+        // Failed refresh: reuse the previous observation, never the retry time.
+        if needs_v4_probe && v4_ok == 0 && let Some(report) = self.qad_conns.current_v4() {
+            reports.push(report);
+        }
+        if needs_v6_probe && v6_ok == 0 && let Some(report) = self.qad_conns.current_v6() {
+            reports.push(report);
+        }
         reports
     }
 
@@ -854,13 +902,14 @@ async fn run_probe_v4(
         .next()
         .await
         .ok_or_else(|| e!(QadProbeError::ReceiverDropped))?;
+    let observed_at = Instant::now();
     let report = QadProbeReport {
         relay: relay.url.clone(),
         addr: SocketAddr::new(addr.ip().to_canonical(), addr.port()),
         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
     };
 
-    let observer = Watchable::new(None);
+    let observer = Watchable::new(Some((report.clone(), observed_at)));
     let endpoint = relay.url.clone();
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let conn = conn.clone();
@@ -871,13 +920,12 @@ async fn run_probe_v4(
                 // that is ivp6 then the address is an [IPv4-Mapped IPv6 Addresses](https://doc.rust-lang.org/beta/std/net/struct.Ipv6Addr.html#ipv4-mapped-ipv6-addresses)
                 let val = SocketAddr::new(val.ip().to_canonical(), val.port());
                 let latency = conn.rtt(PathId::ZERO).unwrap_or_default();
-                observer
-                    .set(Some(QadProbeReport {
-                        relay: endpoint.clone(),
-                        addr: val,
-                        latency,
-                    }))
-                    .ok();
+                let report = QadProbeReport {
+                    relay: endpoint.clone(),
+                    addr: val,
+                    latency,
+                };
+                observer.set(Some((report, Instant::now()))).ok();
             }
         }
     }));
@@ -887,6 +935,8 @@ async fn run_probe_v4(
         report,
         QadConn {
             conn,
+            first_observed_at: observed_at,
+            retry_after: observed_at,
             observer,
             _handle: handle,
         },
@@ -920,13 +970,14 @@ async fn run_probe_v6(
         .next()
         .await
         .ok_or_else(|| e!(QadProbeError::ReceiverDropped))?;
+    let observed_at = Instant::now();
     let report = QadProbeReport {
         relay: relay.url.clone(),
         addr: SocketAddr::new(addr.ip().to_canonical(), addr.port()),
         latency: conn.rtt(PathId::ZERO).unwrap_or_default(),
     };
 
-    let observer = Watchable::new(None);
+    let observer = Watchable::new(Some((report.clone(), observed_at)));
     let endpoint = relay.url.clone();
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let observer = observer.clone();
@@ -937,13 +988,12 @@ async fn run_probe_v6(
                 // that is ivp6 then the address is an [IPv4-Mapped IPv6 Addresses](https://doc.rust-lang.org/beta/std/net/struct.Ipv6Addr.html#ipv4-mapped-ipv6-addresses)
                 let val = SocketAddr::new(val.ip().to_canonical(), val.port());
                 let latency = conn.rtt(PathId::ZERO).unwrap_or_default();
-                observer
-                    .set(Some(QadProbeReport {
-                        relay: endpoint.clone(),
-                        addr: val,
-                        latency,
-                    }))
-                    .ok();
+                let report = QadProbeReport {
+                    relay: endpoint.clone(),
+                    addr: val,
+                    latency,
+                };
+                observer.set(Some((report, Instant::now()))).ok();
             }
         }
     }));
@@ -953,6 +1003,8 @@ async fn run_probe_v6(
         report,
         QadConn {
             conn,
+            first_observed_at: observed_at,
+            retry_after: observed_at,
             observer,
             _handle: handle,
         },
@@ -1017,6 +1069,128 @@ mod tests {
 
     use super::*;
     use crate::net_report::probes::Probe;
+
+    #[test]
+    fn qad_snapshot_keeps_observation_time_and_unknown_mapping() {
+        let at = Instant::now();
+        let later = at + Duration::from_secs(90);
+        let sample = QadProbeReport {
+            relay: "https://one.example.test".parse().unwrap(),
+            addr: "192.0.2.1:42000".parse().unwrap(),
+            latency: Duration::from_millis(10),
+        };
+        let mut report = Report::default();
+        report.update(&ProbeReport::QadIpv4(sample.clone()), at);
+        report.update(&ProbeReport::QadIpv6(QadProbeReport {
+            addr: "[2001:db8::1]:42000".parse().unwrap(),
+            ..sample.clone()
+        }), later);
+        assert_eq!(report.qad_v4_observed_at, Some(at));
+        assert_eq!(report.qad_v6_observed_at, Some(later));
+        assert_eq!(report.mapping_varies_by_dest(), None);
+
+        // Another observation from the same relay refreshes time, not destination diversity.
+        report.update(&ProbeReport::QadIpv4(sample.clone()), later);
+        assert_eq!(report.qad_v4_observed_at, Some(later));
+        assert_eq!(report.mapping_varies_by_dest_ipv4, None);
+        let wire = serde_json::to_value(&report).unwrap();
+        assert!(wire.get("qad_v4_observed_at").is_none());
+        assert!(wire.get("qad_v6_observed_at").is_none());
+        let decoded: Report = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.qad_v4_observed_at, None);
+        assert_eq!(decoded.global_v4, report.global_v4);
+        assert_eq!(decoded, report);
+        let mut different = decoded;
+        different.captive_portal = Some(true);
+        assert_ne!(different, report);
+
+        report.update(&ProbeReport::QadIpv4(QadProbeReport {
+            relay: "https://two.example.test".parse().unwrap(),
+            ..sample
+        }), later);
+        assert_eq!(report.mapping_varies_by_dest_ipv4, Some(false));
+    }
+
+    #[test]
+    fn qad_second_relay_renews_only_the_selected_address() {
+        let first = Instant::now();
+        let second = first + Duration::from_secs(10);
+        let mut report = Report::default();
+        for (url, at, port) in [
+            ("https://one.example.test", first, 42000),
+            ("https://two.example.test", second, 42000),
+            ("https://one.example.test", first, 42000),
+            ("https://three.example.test", second + Duration::from_secs(1), 42001),
+        ] {
+            let sample = QadProbeReport {
+                relay: url.parse().unwrap(),
+                addr: format!("192.0.2.1:{port}").parse().unwrap(),
+                latency: Duration::from_millis(10),
+            };
+            report.update(&ProbeReport::QadIpv4(sample.clone()), at);
+            report.update(&ProbeReport::QadIpv6(QadProbeReport {
+                addr: format!("[2001:db8::1]:{port}").parse().unwrap(),
+                ..sample
+            }), at);
+            if at == second {
+                assert_eq!(report.mapping_varies_by_dest_ipv4, Some(false));
+                assert_eq!(report.mapping_varies_by_dest_ipv6, Some(false));
+            }
+        }
+        assert_eq!(report.mapping_varies_by_dest_ipv4, Some(true));
+        assert_eq!(report.mapping_varies_by_dest_ipv6, Some(true));
+        assert_eq!(report.global_v4.unwrap().port(), 42000);
+        assert_eq!(report.global_v6.unwrap().port(), 42000);
+        assert_eq!(report.qad_v4_observed_at, Some(second));
+        assert_eq!(report.qad_v6_observed_at, Some(second));
+    }
+
+    #[tokio::test]
+    async fn qad_incremental_reprobes_warm_connection_before_expiry() -> Result<()> {
+        let (server, relay) = test_utils::relay().await;
+        let ep = noq::Endpoint::client(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0)).anyerr()?;
+        let config = QuicConfig {
+            ep: ep.clone(),
+            client_config: iroh_relay::tls::make_dangerous_client_config(),
+            ipv4: true,
+            ipv6: false,
+        };
+        let tls = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider()).expect("infallible");
+        let mut client = Client::new(
+            DnsResolver::new(),
+            RelayMap::from(relay),
+            Options::new(tls).quic_config(Some(config)),
+            Default::default(),
+        );
+        let state = IfStateDetails { have_v4: true, have_v6: false };
+        let stop = CancellationToken::new();
+        let first = client.spawn_qad_probes(&state, 1, true, stop.child_token()).await;
+        assert_eq!(first.len(), 1);
+        let warm = client.spawn_qad_probes(&state, 1, false, stop.child_token()).await;
+        assert_eq!(warm[0].1, first[0].1);
+        let conn = &client.qad_conns.v4.as_ref().unwrap().1;
+        let (sample, _) = conn.observer.get().unwrap();
+        let old = Instant::now() - Duration::from_secs(241);
+        conn.observer.set(Some((sample, old))).unwrap();
+        assert!(conn.conn.close_reason().is_none());
+        let cancel = stop.child_token();
+        cancel.cancel();
+        let failed = client.spawn_qad_probes(&state, 1, false, cancel).await;
+        assert_eq!(failed[0].1, old);
+        let throttled = client.spawn_qad_probes(&state, 1, false, stop.child_token()).await;
+        assert_eq!(throttled[0].1, old);
+        client.qad_conns.v4.as_mut().unwrap().1.retry_after = Instant::now();
+        let renewed = client.spawn_qad_probes(&state, 1, false, stop.child_token()).await;
+        assert_eq!(renewed.len(), 1);
+        assert!(renewed[0].1 > old);
+        assert_eq!(client.qad_conns.current_v4().unwrap().1, renewed[0].1);
+        stop.cancel();
+        drop(client);
+        ep.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
 
     #[test]
     fn relay_tls_server_names() {
@@ -1162,6 +1336,7 @@ mod tests {
                 r.relay_latency
             );
             assert!(r.global_v4.is_some(), "expected globalV4 set");
+            assert!(r.qad_v4_observed_at.is_some());
             assert!(r.preferred_relay.is_some(),);
             cancel.cancel();
         }

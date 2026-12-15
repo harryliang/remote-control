@@ -236,7 +236,7 @@ pause
 
 - **Windows & Android**: Check **Settings → Check for Updates** or run `remote-control update` to upgrade manually (GitHub + CNB mirrors).
 - **macOS, Linux & iOS (Beta)**: macOS and Linux do not yet have auto-update or CNB mirror sync—download updates manually from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) (upgrade Linux `.deb` via your package manager); iOS requires re-sideloading the updated IPA.
-- Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0).
+- Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [QQ Group](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0).
 
 ## Code signing policy
 

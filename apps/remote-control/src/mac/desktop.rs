@@ -2,8 +2,6 @@
 //! There is one desktop per logged-in user; the lock screen is detected so
 //! the viewer can be told why the picture is black.
 
-use std::time::Duration;
-
 use anyhow::Result;
 
 pub fn enable() {}
@@ -13,11 +11,6 @@ pub fn enabled() -> bool {
 }
 
 pub fn follow() -> Result<Option<String>> {
-    Ok(None)
-}
-
-#[allow(dead_code)]
-pub fn follow_cached(_max_age: Duration) -> Result<Option<String>> {
     Ok(None)
 }
 
@@ -35,33 +28,8 @@ pub fn switched() -> bool {
     false
 }
 
-#[allow(dead_code)]
-pub fn in_rdp_session() -> bool {
-    false
-}
-
-pub fn session_is_active_rdp(_session_id: u32) -> bool {
-    false
-}
-
-pub fn session_username(_session_id: u32) -> Option<String> {
-    std::env::var("USER").ok()
-}
-
 pub fn active_rdp_session() -> bool {
     false
-}
-
-#[allow(dead_code)]
-pub fn allow_rdp_pipe_session(
-    _client_session: u32,
-    _my_session: u32,
-    _client_is_active_rdp: bool,
-    _client_is_admin: bool,
-    _my_user: Option<&str>,
-    _client_user: Option<&str>,
-) -> bool {
-    true
 }
 
 /// `HINT_LOCKED` while the Mac shows its lock screen.

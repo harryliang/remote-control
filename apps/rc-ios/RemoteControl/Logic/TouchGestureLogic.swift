@@ -4,7 +4,7 @@ import Foundation
 let gestureLongPressMs: Int64 = 350
 let trackpadDoubleTapWindowMs: Int64 = 190
 let trackpadDoubleTapLiftMaxMs: Int64 = 260
-let directDoubleTapWindowMs: Int64 = 280
+let directDoubleTapWindowMs: Int64 = 400
 let directDoubleTapMaxDistDp: CGFloat = 44
 let twoFingerTapMaxMs: Int64 = 270
 let threeFingerTapMaxMs: Int64 = 280

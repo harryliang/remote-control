@@ -383,14 +383,24 @@ fn create_window() -> Result<HWND> {
 }
 
 /// The clipboard is shared by every program; another one may hold it for a moment.
-fn open(hwnd: HWND) -> Result<()> {
-    for _ in 0..20 {
+fn open_retry(hwnd: HWND, attempts: usize, delay: Duration) -> Result<()> {
+    for i in 0..attempts {
         if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(25));
+        if i + 1 < attempts {
+            std::thread::sleep(delay);
+        }
     }
     bail!("the clipboard stayed busy")
+}
+
+fn open(hwnd: HWND) -> Result<()> {
+    open_retry(hwnd, 20, Duration::from_millis(25))
+}
+
+fn open_ui(hwnd: HWND) -> Result<()> {
+    open_retry(hwnd, 6, Duration::from_millis(5))
 }
 
 /// Bytes of a clipboard handle, while the clipboard is open.
@@ -407,6 +417,32 @@ fn global_bytes(h: HANDLE) -> Option<Vec<u8>> {
     }
 }
 
+fn unicode_text() -> Result<Option<String>> {
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
+        return Ok(None);
+    }
+    let h = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }?;
+    let bytes = global_bytes(h).context("no text data")?;
+    let units: Vec<u16> = bytes.chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&u| u != 0).collect();
+    Ok(Some(String::from_utf16_lossy(&units)))
+}
+
+pub(crate) fn get_text(hwnd: HWND) -> Result<Option<String>> {
+    open_ui(hwnd)?;
+    let result = unicode_text();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    result
+}
+
+pub(crate) fn set_text(hwnd: HWND, text: String) -> Result<()> {
+    let mut b: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    b.shrink_to_fit();
+    write_raw(hwnd, CF_UNICODETEXT.0 as u32, &b, true)
+}
+
 fn read(hwnd: HWND) -> Result<Option<Content>> {
     open(hwnd)?;
     let r = (|| unsafe {
@@ -418,10 +454,7 @@ fn read(hwnd: HWND) -> Result<Option<Content>> {
             }
             log!("clipboard: an empty or unreadable list of copied files ({} bytes)", b.len());
         }
-        if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
-            let b = GetClipboardData(CF_UNICODETEXT.0 as u32).ok().and_then(global_bytes).context("no text data")?;
-            let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
-            let text = String::from_utf16_lossy(&units);
+        if let Some(text) = unicode_text()? {
             if text.len() > MAX_TEXT {
                 bail!("text of {} bytes is too long to send", text.len());
             }
@@ -538,7 +571,11 @@ fn write(hwnd: HWND, c: &Content) -> Result<()> {
         }
         Content::Files(_) => bail!("files copied here are not set here"),
     };
-    open(hwnd)?;
+    write_raw(hwnd, format, &bytes, false)
+}
+
+fn write_raw(hwnd: HWND, format: u32, bytes: &[u8], ui_budget: bool) -> Result<()> {
+    if ui_budget { open_ui(hwnd)?; } else { open(hwnd)?; }
     let r = unsafe {
         (|| {
             EmptyClipboard()?;

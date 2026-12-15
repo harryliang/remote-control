@@ -50,7 +50,7 @@ const FAILED_SHOW: Duration = Duration::from_secs(10);
 
 /// The class of this program's session windows, given in `create`: the main
 /// window and every window popped out of it, in whichever process.
-pub(super) const SESSION_CLASS: &str = "remote-control-session";
+pub(super) const SESSION_CLASS: &str = crate::hotkeys::win::SESSION_CLASS;
 
 /// Window property storing the root (main) session HWND shared by a main
 /// window and every display window popped out of it, isolating drag handoff
@@ -229,13 +229,21 @@ pub fn preparing_display(label: &str, open: impl FnOnce(&dyn Fn() -> bool) -> Re
             None
         };
         let parent = HWND(this_window() as *mut _);
-        if let Some(d) = &dialog {
+        let dialog_open = std::cell::Cell::new(false);
+        if !super::boss_hidden() && let Some(d) = &dialog {
             let _ = d.SetTitle(&HSTRING::from(label));
             let _ = d.SetLine(1, &HSTRING::from(tr("正在准备虚拟屏…", "Preparing virtual display…")), false, None);
-            let _ = d.StartProgressDialog(Some(parent), None, PROGDLG_NOTIME | PROGDLG_NOPROGRESSBAR, None);
+            if d.StartProgressDialog(Some(parent), None, PROGDLG_NOTIME | PROGDLG_NOPROGRESSBAR, None).is_ok() {
+                dialog_open.set(true);
+            }
         }
-        let result = open(&|| is_closed() || dialog.as_ref().is_some_and(|d| d.HasUserCancelled().as_bool()));
-        if let Some(d) = dialog {
+        let result = open(&|| {
+            if super::boss_hidden() && dialog_open.replace(false) && let Some(d) = &dialog {
+                let _ = d.StopProgressDialog();
+            }
+            is_closed() || (dialog_open.get() && dialog.as_ref().is_some_and(|d| d.HasUserCancelled().as_bool()))
+        });
+        if dialog_open.replace(false) && let Some(d) = dialog {
             let _ = d.StopProgressDialog();
         }
         if com {
@@ -247,7 +255,7 @@ pub fn preparing_display(label: &str, open: impl FnOnce(&dyn Fn() -> bool) -> Re
 
 pub fn show_popout_error(label: &str, message: String) {
     set_vdisplay_error(message.clone());
-    if !is_closed() {
+    if !is_closed() && !super::boss_hidden() {
         // No owner: acknowledging an error must not lock the parent viewer.
         let _ = unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from(label), MB_OK | MB_ICONWARNING) };
     }

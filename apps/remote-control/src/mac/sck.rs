@@ -30,7 +30,7 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType, SCWindow,
 };
 
-use crate::{log, macmedia::*};
+use crate::macmedia::*;
 
 /// A captured picture: a retained NV12 `CVPixelBuffer` and when it was shown
 /// (host clock, nanoseconds).
@@ -464,11 +464,6 @@ impl Drop for Capture {
         let _ = wait_done("stopping the screen capture", |b| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(b)) });
         let _ = self.video;
     }
-}
-
-/// Whether ScreenCaptureKit is allowed to record (asks once if not).
-pub fn check_permission() -> Result<()> {
-    shareable_content().map(|_| ()).inspect_err(|e| log!("{e:#}"))
 }
 
 thread_local! {

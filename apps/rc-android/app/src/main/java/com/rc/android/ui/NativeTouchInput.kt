@@ -5,11 +5,28 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
 
+internal interface NativeTouchHoldCallbacks {
+    fun onLongPressStart(pos: Offset, totalMs: Long)
+    fun onLongPressCancel()
+    fun onHoldArmed(pos: Offset)
+    fun onHoldCleared()
+    fun onRightClick(pos: Offset, normX: Float, normY: Float)
+}
+
 /** Original Android pointer IDs can be sparse and their event indices change as fingers lift. */
 internal class NativeTouchInput(
     private val schedule: (Runnable) -> Unit,
     private val send: (IntArray) -> Unit,
+    private val scheduleDelayed: (Runnable, Long) -> Unit = { _, _ -> },
+    private val cancelDelayed: (Runnable) -> Unit = {},
+    private val longPressMs: Long = DIRECT_LONG_PRESS_MS,
 ) {
+    private enum class HoldState { Idle, Pending, Armed }
+
+    var holdCallbacks: NativeTouchHoldCallbacks? = null
+    var touchSlopPx: Float = 24f
+    var holdDragSlopPx: Float = 54f
+
     private val slots = IntArray(10) { -1 }
     private val lastPosition = IntArray(slots.size)
     private var tracking = false
@@ -21,7 +38,65 @@ internal class NativeTouchInput(
         pending = null
     }
 
+    private var holdState = HoldState.Idle
+    private var holdPointerId = -1
+    private var holdStartPos = Offset.Zero
+    private var holdNormX = 0f
+    private var holdNormY = 0f
+    private val holdTimeout = Runnable {
+        if (holdState == HoldState.Pending) {
+            holdState = HoldState.Armed
+            holdCallbacks?.onLongPressCancel()
+            holdCallbacks?.onHoldArmed(holdStartPos)
+        }
+    }
+
+    private fun clearHold() {
+        cancelDelayed(holdTimeout)
+        when (holdState) {
+            HoldState.Pending -> holdCallbacks?.onLongPressCancel()
+            HoldState.Armed -> holdCallbacks?.onHoldCleared()
+            HoldState.Idle -> Unit
+        }
+        holdState = HoldState.Idle
+        holdPointerId = -1
+    }
+
+    internal fun beginHold(pointerId: Int, pos: Offset, norm: Pair<Float, Float>?) {
+        clearHold()
+        if (holdCallbacks == null || norm == null) return
+        holdPointerId = pointerId
+        holdStartPos = pos
+        holdNormX = norm.first
+        holdNormY = norm.second
+        holdState = HoldState.Pending
+        holdCallbacks?.onLongPressStart(pos, longPressMs)
+        scheduleDelayed(holdTimeout, longPressMs)
+    }
+
+    internal fun updateHoldMove(pointerId: Int, pos: Offset) {
+        if (holdState == HoldState.Idle) return
+        if (pointerId != holdPointerId) {
+            clearHold()
+            return
+        }
+        val dist = (pos - holdStartPos).getDistance()
+        if (holdState == HoldState.Pending && dist > touchSlopPx) {
+            clearHold()
+        } else if (holdState == HoldState.Armed && dist >= holdDragSlopPx) {
+            clearHold()
+        }
+    }
+
+    internal fun consumeArmedRightClickOnUp(canceled: Boolean): Triple<Offset, Float, Float>? {
+        val armed = !canceled && holdState == HoldState.Armed
+        val result = if (armed) Triple(holdStartPos, holdNormX, holdNormY) else null
+        clearHold()
+        return result
+    }
+
     fun cancel() {
+        clearHold()
         tracking = false
         pending = null
         if (slots.any { it >= 0 }) send(IntArray(0))
@@ -34,6 +109,10 @@ internal class NativeTouchInput(
             cancel()
             tracking = event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
                 event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+            if (tracking && event.pointerCount == 1) {
+                val pos = Offset(event.getX(0), event.getY(0))
+                beginHold(event.getPointerId(0), pos, map(pos, false))
+            }
         }
         if (!tracking) return false
         if (action == MotionEvent.ACTION_CANCEL) {
@@ -47,11 +126,32 @@ internal class NativeTouchInput(
             MotionEvent.ACTION_MOVE -> MOVE
             else -> return true
         }
-        val changed = if (phase == MOVE) -1 else event.actionIndex
-        frame(event.pointerCount, changed, phase,
+        when (action) {
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> clearHold()
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount != 1) {
+                    clearHold()
+                } else if (holdState != HoldState.Idle) {
+                    val idx = event.findPointerIndex(holdPointerId)
+                    if (idx < 0) clearHold()
+                    else updateHoldMove(holdPointerId, Offset(event.getX(idx), event.getY(idx)))
+                }
+            }
+        }
+        val rightClick = if (action == MotionEvent.ACTION_UP) {
+            consumeArmedRightClickOnUp(phase == CANCEL)
+        } else {
+            null
+        }
+        val effectivePhase = if (rightClick != null) CANCEL else phase
+        val changed = if (effectivePhase == MOVE) -1 else event.actionIndex
+        frame(event.pointerCount, changed, effectivePhase,
             { i -> if (event.getToolType(i) == MotionEvent.TOOL_TYPE_FINGER) event.getPointerId(i) else -1 },
             { i, clamp -> map(Offset(event.getX(i), event.getY(i)), clamp) })
         if (action == MotionEvent.ACTION_UP) tracking = false
+        if (rightClick != null) {
+            holdCallbacks?.onRightClick(rightClick.first, rightClick.second, rightClick.third)
+        }
         return true
     }
 

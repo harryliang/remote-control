@@ -551,12 +551,17 @@ fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let f_xs = c.font(px(11), false);
     let pad = px(6);
     let map = mac_keys::key_map();
-    let shortcuts: [(&str, &str); 5] = [
-        (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), "Ctrl+Alt+Shift+Z"),
-        (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc")),
-        (tr("退出远程会话", "Close remote session"), "Ctrl+Alt+Shift+Q"),
-        (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9"),
-        (tr("强制退出应用", "Force Quit"), tr("Ctrl+Alt+Esc 或 End", "Ctrl+Alt+Esc or End")),
+    use crate::hotkeys::Action;
+    let keys = crate::window::viewer_hotkeys();
+    let label = |action| keys.get(action).map_or_else(|| tr("已禁用", "Disabled").to_owned(), |h| h.to_string());
+    let shortcuts: [(&str, String); 7] = [
+        (tr("老板模式", "Boss mode"), label(Action::Boss)),
+        (tr("全屏 / 退出全屏", "Toggle fullscreen"), label(Action::Fullscreen)),
+        (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), label(Action::Release)),
+        (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc").to_owned()),
+        (tr("退出远程会话", "Close remote session"), label(Action::Quit)),
+        (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9".to_owned()),
+        (tr("强制退出应用", "Force Quit"), tr("Ctrl+Alt+Esc 或 End", "Ctrl+Alt+Esc or End").to_owned()),
     ];
     let tips: [&str; 3] = [
         tr("复制粘贴照常按 Ctrl+C / Ctrl+V", "Copy and paste: Ctrl+C / Ctrl+V as usual"),
@@ -564,7 +569,10 @@ fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
         tr("切回本机：窗口模式点窗外；释放后点画面恢复", "Switch back: click outside; click canvas to resume"),
     ];
     let mut need_w = px(324);
-    for (label, key) in map.iter().chain(shortcuts.iter()) {
+    for (label, key) in map.iter() {
+        need_w = need_w.max(pad * 2 + px(16) + c.text_width(label, f_sm) + px(16) + c.text_width(key, f_xs) + px(22));
+    }
+    for (label, key) in &shortcuts {
         need_w = need_w.max(pad * 2 + px(16) + c.text_width(label, f_sm) + px(16) + c.text_width(key, f_xs) + px(22));
     }
     for tip in &tips {
@@ -587,7 +595,7 @@ fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
 
     section(&mut elems, px, pal, pad, w, &mut y, tr("常用快捷键", "Shortcuts"));
     for (label, key) in shortcuts {
-        key_row(&c, f_xs, &mut elems, px, pal, pad, w, y, rh, label, key);
+        key_row(&c, f_xs, &mut elems, px, pal, pad, w, y, rh, label, &key);
         y += rh;
     }
     y += px(4);

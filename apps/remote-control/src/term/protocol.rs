@@ -444,16 +444,8 @@ pub fn matches_exclude(rel: &str, name: &str, patterns: &[String]) -> bool {
     false
 }
 
-/// Sends `src` (a file, or a folder with everything in it) as frames, paths
-/// relative to its parent with `/` between, then `END`. Blocking: runs on a
-/// thread of its own (the host's impersonates its user there). The number of files.
-#[allow(dead_code)]
-pub fn send_tree(src: &Path, out: &Sender<Frame>) -> Result<u64> {
-    send_tree_filtered(src, out, &[], 0)
-}
-
-/// Like `send_tree`, skipping entries matching `excludes` and aborting if total
-/// file bytes exceed `max_bytes` (when non-zero).
+/// Sends a file or folder as frames, with paths relative to its parent, then END.
+/// Skips excluded entries and aborts if file bytes exceed nonzero max_bytes.
 pub fn send_tree_filtered(src: &Path, out: &Sender<Frame>, excludes: &[String], max_bytes: u64) -> Result<u64> {
     const MAX_DEPTH: usize = 64;
     let name = src
@@ -564,13 +556,8 @@ pub(super) fn dest(target: &Path, into_dir: bool, rel: &str) -> Result<PathBuf> 
     Ok(parts.iter().fold(target.to_path_buf(), |p, c| p.join(c)))
 }
 
-/// Writes what `send_tree` sent to `target`; (files, bytes).
-#[allow(dead_code)]
-pub fn recv_tree(target: &Path, inp: &mut Receiver<Frame>) -> Result<(u64, u64)> {
-    recv_tree_limited(target, inp, 0)
-}
-
-/// Like `recv_tree`, aborting if incoming bytes exceed `max_bytes` (when non-zero).
+/// Writes received file frames to target and returns (files, bytes).
+/// Aborts if file bytes exceed nonzero max_bytes.
 pub fn recv_tree_limited(target: &Path, inp: &mut Receiver<Frame>, max_bytes: u64) -> Result<(u64, u64)> {
     let into_dir = target.is_dir();
     let (mut files, mut bytes) = (0u64, 0u64);

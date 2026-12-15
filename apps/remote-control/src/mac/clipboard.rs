@@ -211,6 +211,21 @@ fn image_from_data(data: &NSData, is_png: bool) -> Option<Image> {
     }
 }
 
+pub(crate) fn get_text() -> Option<String> {
+    unsafe {
+        let items = NSPasteboard::generalPasteboard().pasteboardItems()?;
+        items
+            .iter()
+            .find_map(|item| item.stringForType(NSPasteboardTypeString))
+            .map(|text| text.to_string())
+    }
+}
+
+pub(crate) fn set_text(text: String) -> Result<()> {
+    let pb = NSPasteboard::generalPasteboard();
+    write(&pb, &Content::Text(text))
+}
+
 fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
     unsafe {
         match c {

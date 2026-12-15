@@ -44,10 +44,7 @@ use windows::{
     },
     core::{PWSTR, s, w},
 };
-use winreg::{
-    RegKey,
-    enums::{HKEY_CURRENT_USER, HKEY_USERS},
-};
+use crate::reg::{Key, HKEY_CURRENT_USER, HKEY_USERS, HKEY};
 
 use crate::{log, pipeline::PipeShared, proto::Msg};
 
@@ -245,9 +242,9 @@ fn token_user_sid_string(tok: HANDLE) -> Option<String> {
 /// Works both from SYSTEM service `helper` (via `WTSQueryUserToken` -> `HKEY_USERS\<SID>`)
 /// and from a regular user process (`HKEY_CURRENT_USER`).
 pub fn read_console_cursor_base_size() -> u32 {
-    let reg_read = |root: winreg::HKEY, path: &str| -> Option<u32> {
-        let key = RegKey::predef(root).open_subkey(path).ok()?;
-        let v: u32 = key.get_value("CursorBaseSize").ok()?;
+    let reg_read = |root: HKEY, path: &str| -> Option<u32> {
+        let key = Key::open(root, path).ok()?;
+        let v: u32 = key.dword("CursorBaseSize").ok()?;
         Some(v.clamp(32, 256))
     };
 

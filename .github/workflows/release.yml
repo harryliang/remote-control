@@ -29,6 +29,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   plan:
@@ -144,7 +145,53 @@ jobs:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
         run: cargo build --release --locked -p remote-control
 
-      - uses: actions/upload-artifact@v4
+      # While waiting for SignPath's production certificate (Release certificate 2026),
+      # only run test-signing on untagged dry-runs so tagged releases stay cleanly unsigned.
+      - name: Upload unsigned remote-control.exe
+        if: needs.plan.outputs.tag == ''
+        id: upload-unsigned-windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64-unsigned
+          path: target/release/remote-control.exe
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Sign remote-control.exe via SignPath
+        if: needs.plan.outputs.tag == ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 0f3e328c-9878-4e86-bcac-b2f3b2361da5
+          project-slug: remote-control
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: initial
+          github-artifact-id: ${{ steps.upload-unsigned-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-windows
+
+      - name: Verify Authenticode signature
+        if: needs.plan.outputs.tag == ''
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath signed-windows/remote-control.exe
+          $sig | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if (-not $sig.SignerCertificate) {
+            throw "Expected an Authenticode signature on signed-windows/remote-control.exe"
+          }
+
+      - name: Upload signed remote-control.exe
+        if: needs.plan.outputs.tag == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: signed-windows/remote-control.exe
+          if-no-files-found: error
+
+      - name: Upload unsigned remote-control.exe for tagged release
+        if: needs.plan.outputs.tag != ''
+        uses: actions/upload-artifact@v4
         with:
           name: remote-control-windows-x86_64
           path: target/release/remote-control.exe

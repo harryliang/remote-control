@@ -288,16 +288,6 @@ fn without_v6(b: iroh::endpoint::Builder) -> iroh::endpoint::Builder {
         .expect("valid bind address")
 }
 
-const REDIAL_FIRST: Duration = Duration::from_secs(4);
-const REDIAL_CAP: Duration = Duration::from_secs(120);
-
-/// Wait before redialing a peer after `fails` failed attempts in a row:
-/// 4, 8, 16, 32, 64, then 120 s.
-pub fn redial_backoff(fails: u32) -> Duration {
-    let n = fails.saturating_sub(1).min(16);
-    REDIAL_FIRST.saturating_mul(1 << n).min(REDIAL_CAP)
-}
-
 /// Lobby endpoint. `detoured` from [`ipv6_detour`]: no IPv6 for direct paths.
 /// Own relays stay connected (`keep_connected`), and peers' relays are never
 /// placed in the lobby `RelayMap` (matching Windows `node::relays_of`).
@@ -382,7 +372,8 @@ pub fn parse_relay_urls(s: &str) -> Vec<RelayUrl> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_lan_iface_name, redial_backoff, same_net, v4_broadcast};
+    use super::{is_lan_iface_name, same_net, v4_broadcast};
+    use rc_node::peer_book::redial_wait;
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
@@ -437,9 +428,9 @@ mod tests {
     }
 
     #[test]
-    fn redial_backoff_doubles_up_to_cap() {
-        let secs: Vec<u64> = (0..=9).map(|n| redial_backoff(n).as_secs()).collect();
+    fn redial_wait_doubles_up_to_cap() {
+        let secs: Vec<u64> = (0..=9).map(|n| redial_wait(n).as_secs()).collect();
         assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
-        assert_eq!(redial_backoff(u32::MAX), Duration::from_secs(120));
+        assert_eq!(redial_wait(u32::MAX), Duration::from_secs(120));
     }
 }

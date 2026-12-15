@@ -152,19 +152,6 @@ pub struct WindowInfo {
     pub height: i32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct UiNodeInfo {
-    pub id: String,
-    pub control_type: String,
-    pub name: String,
-    pub auto_id: String,
-    pub value: String,
-    pub rect: [i32; 4],
-    pub enabled: bool,
-    pub patterns: Vec<String>,
-    pub depth: usize,
-}
-
 /// Host execution result: JSON metadata + optional PNG binary payload (for `Shot`).
 pub struct GuiResp {
     pub json: serde_json::Value,

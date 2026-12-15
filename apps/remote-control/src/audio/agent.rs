@@ -53,7 +53,7 @@ fn encode_red_cmd(level: u8) -> [u8; 9] {
 /// `remote-control audio-agent`: captures system audio in the logged-in user's
 /// session and writes framed audio packets to stdout.
 pub fn serve() -> Result<()> {
-    crate::stats::QUIET.store(true, Ordering::Relaxed);
+    crate::stats::LOG_STDERR.store(true, Ordering::Relaxed);
     let shared = Arc::new(CaptureState::new(false, 2, false));
     {
         let shared = shared.clone();
@@ -160,6 +160,8 @@ impl AudioHost {
     pub fn configure(&self, new_cfg: AudioCfg) {
         let host_volume = if new_cfg.host_volume <= 100 { new_cfg.host_volume } else { HOST_VOL_UNCHANGED };
         let new_cfg = AudioCfg { channels: new_cfg.channels.clamp(1, 2), host_volume, ..new_cfg };
+        // Serialize the config update and pipe write with agent initialization.
+        let mut guard = self.agent_stdin.lock().unwrap();
         *self.cfg.lock().unwrap() = new_cfg;
         self.state.channels.store(new_cfg.channels, Ordering::Relaxed);
         self.state.lossless.store(new_cfg.lossless, Ordering::Relaxed);
@@ -170,7 +172,6 @@ impl AudioHost {
         }
         self.state.enabled.store(new_cfg.enabled, Ordering::Relaxed);
 
-        let mut guard = self.agent_stdin.lock().unwrap();
         if let Some(stdin) = guard.as_mut() {
             let pkt = encode_cmd(CMD_CONFIG, new_cfg);
             if stdin.write_all(&pkt).is_err() || stdin.flush().is_err() {
@@ -366,17 +367,21 @@ fn run_service_agent(
             }
         });
 
-        let latest = *cfg.lock().unwrap();
-        let init_pkt = encode_cmd(CMD_CONFIG, latest);
+        let mut pipe = agent_stdin.lock().unwrap();
+        let init_pkt = encode_cmd(CMD_CONFIG, *cfg.lock().unwrap());
         let mut last_red = red_level.load(Ordering::Relaxed).min(2);
         let red_pkt = encode_red_cmd(last_red);
-        if stdin.write_all(&init_pkt).is_err() || stdin.write_all(&red_pkt).is_err() || stdin.flush().is_err() {
+        if let Err(e) = stdin.write_all(&init_pkt).and_then(|_| stdin.write_all(&red_pkt)).and_then(|_| stdin.flush()) {
+            drop(pipe);
             drop(stdin);
+            drop(stdout);
+            log!("audio agent initialization: {e:#}; retrying in 2s");
             let _ = proc.wait();
             sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
         }
-        *agent_stdin.lock().unwrap() = Some(stdin);
+        *pipe = Some(stdin);
+        drop(pipe);
 
         let mut len_buf = [0u8; 4];
         let mut body = Vec::new();

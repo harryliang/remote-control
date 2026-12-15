@@ -9,7 +9,7 @@ publish.workspace = true
 # guest-list client and the request codes, which add nothing to iroh's tree.
 [features]
 default = ["server"]
-server = ["iroh-relay/server", "dep:arc-swap", "dep:bytes", "dep:clap", "dep:http-body-util", "dep:hyper", "dep:netdev", "dep:ratatui", "dep:rcgen", "dep:serde", "dep:toml", "dep:tracing-subscriber"]
+server = ["iroh-relay/server", "tokio/rt-multi-thread", "tokio/sync", "tokio/signal", "dep:arc-swap", "dep:bytes", "dep:clap", "dep:http-body-util", "dep:hyper", "dep:netdev", "dep:ratatui", "dep:rcgen", "dep:serde", "dep:toml", "dep:tracing-subscriber"]
 
 [[bin]]
 name = "rc-relay"
@@ -24,12 +24,12 @@ getrandom = "0.4"
 http = "1"
 iroh-base = { version = "1.4.1", default-features = false, features = ["key"] }
 # Patched copy, see vendor/iroh-relay/PATCHES.md.
-iroh-relay = "1.4.1"
+iroh-relay = { version = "1.4.1", default-features = false, features = ["tls-ring"] }
 rc-ident = { path = "../../crates/rc-ident" }
 # Already in the tree through iroh-relay; used for the relay HTTP API calls.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 tracing = "0.1"
 url = "2.5"
 
@@ -51,3 +51,4 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional =
 [dev-dependencies]
 iroh = "1.4.1"
 rcgen = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -139,11 +139,7 @@ impl PrivacyController {
             }
         };
         let temporary = owned.as_deref().or_else(|| marker.as_ref().and_then(|m| m.created_vdisp_id.as_deref()));
-        if marker.is_none() && temporary.is_none() && self.inner.vdisplay.as_ref().is_some_and(|vd|
-            vd.list().iter().any(|d| d.kind == crate::vdisplay::DisplayKind::Temporary)) {
-            bail!("Cannot identify the old privacy output; recovery record retained");
-        }
-        self.verify_current_layout(temporary)?;
+        self.verify_current_layout(temporary, true, false, marker.is_none() && temporary.is_none())?;
         let icons = saved_icons.or_else(|| marker.and_then(|m| m.icon_snap));
         self.finish_marker_recovery(icons)
     }

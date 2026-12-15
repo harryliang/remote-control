@@ -249,6 +249,14 @@ pub struct App {
     pub(super) hwnd: HWND,
     pub(super) b: Backend,
     page: Page,
+    #[cfg(windows)]
+    hotkeys: Option<crate::hotkeys::Hotkeys>,
+    #[cfg(windows)]
+    hotkeys_load_failed: bool,
+    #[cfg(windows)]
+    recording: Option<crate::hotkeys::Action>,
+    #[cfg(windows)]
+    hotkeys_open: bool,
     pub(super) paste: String,
     pub(super) copied: Option<Instant>,
     qr: Option<QrPop>,
@@ -328,6 +336,14 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 hwnd,
                 b,
                 page: Page::Devices,
+                #[cfg(windows)]
+                hotkeys: None,
+                #[cfg(windows)]
+                hotkeys_load_failed: false,
+                #[cfg(windows)]
+                recording: None,
+                #[cfg(windows)]
+                hotkeys_open: false,
                 paste: String::new(),
                 copied: None,
                 qr: None,
@@ -450,18 +466,31 @@ impl host::LobbyApp for App {
     }
 
     fn on_close(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        self.cancel_hotkey_recording();
         if super::backend::PREVIEW {
             std::process::exit(0);
         }
         self.hide_to_tray(ctx);
     }
 
+    #[cfg(windows)]
+    fn on_focus_lost(&mut self) { self.cancel_hotkey_recording(); }
+
     fn on_exit(&mut self) {
+        #[cfg(windows)]
+        self.cancel_hotkey_recording();
         self.flush_theme_save();
         self.b.flush_undoables();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
+        #[cfg(windows)]
+        if self.page != Page::Settings {
+            self.cancel_hotkey_recording();
+            self.hotkeys = None;
+            self.hotkeys_load_failed = false;
+        }
         let ctx = ui.ctx().clone();
         if let Some((peer, rx)) = &self.file_picker {
             match rx.try_recv() {

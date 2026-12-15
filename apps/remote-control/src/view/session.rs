@@ -511,6 +511,7 @@ pub(super) fn run_connected(
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
     #[cfg(windows)]
     let hwnd_raw = hwnd.0 as isize;
+    #[cfg(windows)]
     {
         let frames_wake = frames.clone();
         window::set_resize_wake(Arc::new(move || frames_wake.wake()));

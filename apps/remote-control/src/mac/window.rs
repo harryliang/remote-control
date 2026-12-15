@@ -53,11 +53,9 @@ impl WindowState {
 pub(crate) static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
 
 static SESSION_MONITOR_DPI: LazyLock<Mutex<HashMap<String,u16>>> = LazyLock::new(Mutex::default);
-static HAS_FRAME: AtomicBool = AtomicBool::new(false);
 static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
 static HOST_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
 static CURSOR_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
-static RESIZE_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static CURSOR_DUMP: OnceLock<PathBuf> = OnceLock::new();
 static VDRIVER: Mutex<(u8, String)> = Mutex::new((0, String::new()));
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
@@ -85,26 +83,8 @@ pub(crate) static CURSORS: Mutex<Option<Cursors>> = Mutex::new(None);
 
 pub fn set_preview_mode() {}
 
-pub fn mark_frame_shown() {
-    HAS_FRAME.store(true, Ordering::Release);
-}
-
-pub fn has_frame() -> bool {
-    HAS_FRAME.load(Ordering::Acquire)
-}
-
 pub fn set_cursor_dump(dir: PathBuf) {
     let _ = CURSOR_DUMP.set(dir);
-}
-
-pub fn set_resize_wake(cb: Arc<dyn Fn() + Send + Sync>) {
-    *RESIZE_WAKE.lock().unwrap() = Some(cb);
-}
-
-pub(crate) fn wake_render() {
-    if let Some(cb) = RESIZE_WAKE.lock().unwrap().clone() {
-        cb();
-    }
 }
 
 pub fn set_cursor_wake(cb: Arc<dyn Fn() + Send + Sync>) {
@@ -125,10 +105,6 @@ pub fn set_host_cursor(pos: Option<(u16, u16)>) {
             cb();
         }
     }
-}
-
-pub fn host_cursor() -> Option<(u16, u16)> {
-    *HOST_CURSOR.lock().unwrap()
 }
 
 pub fn take_host_cursor_dirty() -> bool {

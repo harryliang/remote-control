@@ -6,13 +6,14 @@ use std::{
 };
 
 use iroh_base::RelayUrl;
+use n0_future::time::Instant;
 use serde::{Deserialize, Serialize};
 use tracing::{trace, warn};
 
 use super::{ProbeReport, probes::Probe};
 
 /// A net_report report.
-#[derive(Default, Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Eq, Clone, Serialize, Deserialize)]
 #[cfg_attr(not(feature = "unstable-net-report"), allow(unreachable_pub))]
 #[non_exhaustive]
 pub struct Report {
@@ -32,9 +33,29 @@ pub struct Report {
     pub global_v4: Option<SocketAddrV4>,
     /// The discovered global IPv6 address and port, if any.
     pub global_v6: Option<SocketAddrV6>,
+    // Observation times belong to the selected addresses, not the report collecting them.
+    #[serde(skip)]
+    pub(crate) qad_v4_observed_at: Option<Instant>,
+    #[serde(skip)]
+    pub(crate) qad_v6_observed_at: Option<Instant>,
     /// CaptivePortal is set when we think there's a captive portal that is
     /// intercepting HTTP traffic.
     pub captive_portal: Option<bool>,
+}
+
+// The observation clock is local to this process and is not part of a wire report.
+impl PartialEq for Report {
+    fn eq(&self, other: &Self) -> bool {
+        self.udp_v4 == other.udp_v4
+            && self.udp_v6 == other.udp_v6
+            && self.mapping_varies_by_dest_ipv4 == other.mapping_varies_by_dest_ipv4
+            && self.mapping_varies_by_dest_ipv6 == other.mapping_varies_by_dest_ipv6
+            && self.preferred_relay == other.preferred_relay
+            && self.relay_latency == other.relay_latency
+            && self.global_v4 == other.global_v4
+            && self.global_v6 == other.global_v6
+            && self.captive_portal == other.captive_portal
+    }
 }
 
 impl fmt::Display for Report {
@@ -65,7 +86,7 @@ impl Report {
     }
 
     /// Updates a net_report [`Report`] with a new [`ProbeReport`].
-    pub(super) fn update(&mut self, report: &ProbeReport) {
+    pub(super) fn update(&mut self, report: &ProbeReport, observed_at: Instant) {
         match report {
             ProbeReport::Https(report) => {
                 self.relay_latency
@@ -85,7 +106,8 @@ impl Report {
 
                 self.udp_v4 = true;
 
-                if let Some(global) = self.global_v4 {
+                let multiple = self.relay_latency.ipv4.len() > 1;
+                if let Some(global) = self.global_v4 && multiple {
                     if global == ipp {
                         if self.mapping_varies_by_dest_ipv4.is_none() {
                             self.mapping_varies_by_dest_ipv4 = Some(false);
@@ -94,8 +116,12 @@ impl Report {
                         self.mapping_varies_by_dest_ipv4 = Some(true);
                         warn!("IPv4 address detected by QAD varies by destination");
                     }
-                } else {
+                }
+                if (!multiple || self.global_v4.is_none_or(|selected| selected == ipp))
+                    && self.qad_v4_observed_at.is_none_or(|at| observed_at > at)
+                {
                     self.global_v4 = Some(ipp);
+                    self.qad_v4_observed_at = Some(observed_at);
                 }
                 trace!(?self.global_v4, ?self.mapping_varies_by_dest_ipv4, %ipp, "stored report");
             }
@@ -112,7 +138,8 @@ impl Report {
                 };
 
                 self.udp_v6 = true;
-                if let Some(global) = self.global_v6 {
+                let multiple = self.relay_latency.ipv6.len() > 1;
+                if let Some(global) = self.global_v6 && multiple {
                     if global == ipp {
                         if self.mapping_varies_by_dest_ipv6.is_none() {
                             self.mapping_varies_by_dest_ipv6 = Some(false);
@@ -121,8 +148,12 @@ impl Report {
                         self.mapping_varies_by_dest_ipv6 = Some(true);
                         warn!("IPv6 address detected by QAD varies by destination");
                     }
-                } else {
+                }
+                if (!multiple || self.global_v6.is_none_or(|selected| selected == ipp))
+                    && self.qad_v6_observed_at.is_none_or(|at| observed_at > at)
+                {
                     self.global_v6 = Some(ipp);
+                    self.qad_v6_observed_at = Some(observed_at);
                 }
                 trace!(?self.global_v6, ?self.mapping_varies_by_dest_ipv6, %ipp, "stored report");
             }

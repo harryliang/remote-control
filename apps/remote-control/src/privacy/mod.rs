@@ -69,9 +69,11 @@ use driver::{
 };
 use driver::{
     InputBlocker, collect_active_targets, ensure_private_output, independent_source,
-    lock_workstation_and_wait, path_is_virtual, primary_physical_spec, privacy_path_index,
-    private_virtual_metrics,
+    lock_workstation_and_wait, primary_physical_spec, privacy_path_index,
+    private_virtual_metrics, virtual_output,
 };
+#[cfg(test)]
+use driver::path_is_virtual;
 pub(crate) use popout::{
     LayoutNotReady, PrivatePopoutNeedsGrant, begin_privacy_switch,
     evaluate_create_display_policy, should_cancel_grace,
@@ -192,7 +194,7 @@ impl PrivacyController {
         if let Some(vd) = &ctrl.inner.vdisplay { vd.bind_display_gate(Arc::downgrade(&ctrl.inner)); }
         if !cfg!(test) && let Err(e) = ctrl.recover_from_marker(false, true) {
             ctrl.mark_restore_pending(None, None, true);
-            log!("privacy: retained recovery file: {e:#}");
+            log!("privacy: retained recovery file {}: {e:#}", ctrl.inner.recovery_file.display());
         }
         if !cfg!(test) { ctrl.restore_dpi_if_idle(); }
         ctrl
@@ -323,7 +325,7 @@ impl PrivacyController {
             } else {
                 let phys_paths: Vec<&DISPLAYCONFIG_PATH_INFO> = saved_paths
                     .iter()
-                    .filter(|p| !path_is_virtual(p, &existing_vdisps) && !is_headless_placeholder_path(p))
+                    .filter(|p| !virtual_output(p, &existing_vdisps) && !is_headless_placeholder_path(p))
                     .collect();
                 let primary_spec = primary_physical_spec(&phys_paths, saved_modes);
                 let (width, height, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
@@ -496,7 +498,7 @@ impl PrivacyController {
 
         let phys_paths: Vec<&DISPLAYCONFIG_PATH_INFO> = saved_paths
             .iter()
-            .filter(|p| !path_is_virtual(p, &existing_vdisps) && !is_headless_placeholder_path(p))
+            .filter(|p| !virtual_output(p, &existing_vdisps) && !is_headless_placeholder_path(p))
             .collect();
         let had_physical = !phys_paths.is_empty();
         for p in &phys_paths {

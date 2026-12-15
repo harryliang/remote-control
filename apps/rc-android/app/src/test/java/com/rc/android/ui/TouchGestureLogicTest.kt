@@ -304,20 +304,24 @@ class TouchGestureLogicTest {
 
         ctrl.onFirstDown(Offset(500f, 500f), 100L)
         assertEquals(GESTURE_LONG_PRESS_MS, ctrl.longPressRemainingMs(100L))
+        assertEquals(0L, ctrl.longPressRemainingMs(100L + GESTURE_LONG_PRESS_MS))
         ctrl.onLongPressTimeout()
 
         assertEquals(PadGesture.LongPressed, ctrl.mode)
         assertFalse(ctrl.leftButtonDown)
         assertEquals(1, host.buzzCount)
-        assertEquals(listOf("rippleR"), host.events)
+        assertEquals(
+            listOf("rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"),
+            host.events,
+        )
 
-        // Moving finger after long-press must NOT start left-drag
+        // Moving finger after long-press must NOT start left-drag or fire again
         ctrl.onPointerUpdate(listOf(Offset(620f, 560f)), 500L)
         assertEquals(PadGesture.LongPressed, ctrl.mode)
         assertFalse(ctrl.leftButtonDown)
         assertEquals(0, host.events.count { it.startsWith("L:") })
 
-        // Lifting fires right-click
+        // Lifting must NOT fire a duplicate right-click
         assertTrue(ctrl.onPointerUpdate(emptyList(), 550L))
         assertEquals(
             listOf("rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"),
@@ -331,15 +335,13 @@ class TouchGestureLogicTest {
         val ctrl = host.newController()
 
         ctrl.onFirstDown(Offset(500f, 500f), 100L)
-        ctrl.onLongPressTimeout()
-        assertEquals(PadGesture.LongPressed, ctrl.mode)
-
-        // Second finger lands and drags in parallel -> 2-finger scroll, NO right-click
-        ctrl.onPointerUpdate(listOf(Offset(500f, 500f), Offset(600f, 500f)), 480L)
+        // Second finger lands before long-press fires -> 2-finger scroll, NO right-click
+        ctrl.onPointerUpdate(listOf(Offset(500f, 500f), Offset(600f, 500f)), 200L)
         assertEquals(PadGesture.TwoPending, ctrl.mode)
-        ctrl.onPointerUpdate(listOf(Offset(500f, 600f), Offset(600f, 600f)), 540L)
+        assertNull(ctrl.longPressRemainingMs(200L))
+        ctrl.onPointerUpdate(listOf(Offset(500f, 600f), Offset(600f, 600f)), 260L)
         assertEquals(PadGesture.TwoScroll, ctrl.mode)
-        assertTrue(ctrl.onPointerUpdate(emptyList(), 600L))
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 320L))
         assertEquals(0, host.events.count { it.startsWith("R:") })
         assertTrue(host.wheels.isNotEmpty())
         assertEquals(0, host.pinchPanCount)
@@ -708,5 +710,79 @@ class TouchGestureLogicTest {
         assertTrue(ctrl.onPointerUpdate(emptyList(), 280L))
 
         assertTrue(host.flings.isEmpty())
+    }
+
+    @Test
+    fun directDoubleTapAnchorsCoordinateAndSuppressesMicroJitter() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController(touchSlop = 8f, densityScale = 1f)
+
+        // Tap 1 at (300, 400)
+        ctrl.onFirstDown(Offset(300f, 400f), 100L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 150L))
+        ctrl.onGestureFinally()
+        assertEquals(listOf("rippleL", "to(300,400)", "L:down", "L:up", "relMod"), host.events)
+        host.events.clear()
+
+        // Tap 2 lands 150ms later with 18dp finger drift at (318, 405), plus 12px jitter (> 8px slop, < 14px boosted slop)
+        ctrl.onFirstDown(Offset(318f, 405f), 300L)
+        ctrl.onPointerUpdate(listOf(Offset(328f, 411f)), 320L)
+        assertEquals(DirectGesture.Pending, ctrl.mode)
+        assertTrue(host.panDeltas.isEmpty())
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 350L))
+        ctrl.onGestureFinally()
+        // Second click hits the exact anchored coordinate (300, 400) for a clean Windows double-click
+        assertEquals(listOf("rippleL", "to(300,400)", "L:down", "L:up", "relMod"), host.events)
+    }
+
+    @Test
+    fun directTripleTapKeepsSameAnchorAndOutsideWindowResetsAnchor() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController(touchSlop = 8f, densityScale = 1f)
+
+        // Tap 1 -> Tap 2 -> Tap 3 within 400ms gaps and 44dp radius
+        ctrl.onFirstDown(Offset(300f, 400f), 100L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 140L))
+        ctrl.onGestureFinally()
+        host.events.clear()
+
+        ctrl.onFirstDown(Offset(315f, 408f), 490L) // 350ms after Tap 1 up
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 530L))
+        ctrl.onGestureFinally()
+        assertEquals(listOf("rippleL", "to(300,400)", "L:down", "L:up", "relMod"), host.events)
+        host.events.clear()
+
+        ctrl.onFirstDown(Offset(320f, 412f), 730L) // 200ms after Tap 2 up
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 770L))
+        ctrl.onGestureFinally()
+        assertEquals(listOf("rippleL", "to(300,400)", "L:down", "L:up", "relMod"), host.events)
+        host.events.clear()
+
+        // Tap 4 after > 400ms uses its own new position
+        ctrl.onFirstDown(Offset(315f, 408f), 1200L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 1240L))
+        ctrl.onGestureFinally()
+        assertEquals(listOf("rippleL", "to(315,408)", "L:down", "L:up", "relMod"), host.events)
+    }
+
+    @Test
+    fun directAbortedGestureClearsDoubleTapAnchor() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController(touchSlop = 8f, densityScale = 1f)
+
+        ctrl.onFirstDown(Offset(300f, 400f), 100L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 140L))
+        ctrl.onGestureFinally()
+        host.events.clear()
+
+        // Aborted mid-gesture (onGestureFinally while still Pending) clears the anchor
+        ctrl.onFirstDown(Offset(305f, 402f), 200L)
+        ctrl.onGestureFinally()
+
+        // Next tap must use its own coordinate instead of the stale (300, 400) anchor
+        ctrl.onFirstDown(Offset(312f, 406f), 260L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 300L))
+        ctrl.onGestureFinally()
+        assertEquals(listOf("rippleL", "to(312,406)", "L:down", "L:up", "relMod"), host.events)
     }
 }

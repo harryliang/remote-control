@@ -43,6 +43,8 @@ mod input_guard;
 #[cfg_attr(target_os = "macos", path = "mac/install.rs")]
 mod install;
 mod keys;
+#[cfg(windows)]
+pub(crate) use crate::store::hotkeys;
 mod mac_keys;
 mod lobby;
 mod lossim;
@@ -108,6 +110,10 @@ mod macmedia;
 #[cfg(target_os = "macos")]
 #[path = "mac/sck.rs"]
 mod macsck;
+/// Core Audio Process Tap (macOS 14.2+): pre-volume, pre-mute system sound capture.
+#[cfg(target_os = "macos")]
+#[path = "mac/tap.rs"]
+mod mactap;
 /// VideoToolbox decoding for the viewer.
 #[cfg(target_os = "macos")]
 #[path = "mac/decode.rs"]

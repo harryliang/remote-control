@@ -29,7 +29,7 @@ use iroh::{
 use netdev::interface::types::InterfaceType;
 use rc_node::doctor::{self as probes, DnsAnomaly, ProbeError, RelayTimings, is_cgnat_v4, is_fake_ip};
 #[cfg(windows)]
-use winreg::{RegKey, enums::*};
+use crate::reg::{Key, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
 #[cfg(windows)]
 use crate::install;
@@ -890,7 +890,7 @@ fn inspect_local_env() -> LocalEnv {
                     .chain(std::iter::repeat(None)),
             )
             .filter(|(n, f)| {
-                is_public_v6(n.addr()) && f.is_none_or(|fl| !fl.deprecated && !fl.tentative)
+                rc_net::net::is_public_v6(&n.addr()) && f.is_none_or(|fl| !fl.deprecated && !fl.tentative)
             })
             .map(|(n, _)| n.addr())
             .collect();
@@ -1026,10 +1026,6 @@ fn inspect_local_env() -> LocalEnv {
     }
 }
 
-fn is_public_v6(ip: Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xe000) == 0x2000
-}
-
 fn is_link_local_v6(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
 }
@@ -1130,12 +1126,11 @@ fn is_tun_adapter(label_lower: &str, if_type: InterfaceType) -> bool {
 
 #[cfg(windows)]
 fn check_ipv6_registry_disabled() -> bool {
-    let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
+    let Ok(key) = Key::open(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
     else {
         return false;
     };
-    let Ok(val): Result<u32, _> = key.get_value("DisabledComponents") else {
+    let Ok(val): Result<u32, _> = key.dword("DisabledComponents") else {
         return false;
     };
     // Bit 4 (0x10) disables IPv6 on all non-tunnel interfaces; 0xff disables all IPv6.
@@ -1144,14 +1139,13 @@ fn check_ipv6_registry_disabled() -> bool {
 
 #[cfg(windows)]
 fn read_system_proxy() -> Option<String> {
-    let key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+    let key = Key::open(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
         .ok()?;
-    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    let enabled: u32 = key.dword("ProxyEnable").unwrap_or(0);
     if enabled == 0 {
         return None;
     }
-    let server: String = key.get_value("ProxyServer").unwrap_or_default();
+    let server: String = key.text("ProxyServer").unwrap_or_default();
     let trimmed = server.trim();
     if trimmed.is_empty() {
         None
@@ -1633,10 +1627,9 @@ fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<usize> {
 #[cfg(windows)]
 fn fix_enable_ipv6(adapter: Option<&str>, fix_registry: bool) -> Result<String> {
     if fix_registry {
-        let (key, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .create_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
+        let key = Key::create(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
             .context("open Tcpip6 registry key")?;
-        key.set_value("DisabledComponents", &0u32)
+        key.set_dword("DisabledComponents", 0)
             .context("clear DisabledComponents")?;
     }
     if let Some(name) = adapter.filter(|s| !s.trim().is_empty()) {
@@ -1757,7 +1750,11 @@ pub fn open_shell_target(target: &str) -> Result<()> {
     if !(target.starts_with("http://") || target.starts_with("https://")) {
         return Err(anyhow!("disallowed target"));
     }
-    Command::new("/usr/bin/open").arg(target).spawn().map(|_| ()).map_err(|e| anyhow!("open: {e}"))
+    let mut child = Command::new("/usr/bin/open").arg(target).spawn().map_err(|e| anyhow!("open: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(not(windows))]

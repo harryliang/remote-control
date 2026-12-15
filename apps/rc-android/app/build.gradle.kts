@@ -123,7 +123,7 @@ android {
             useLegacyPackaging = true
         }
         resources {
-            excludes += listOf("/META-INF/{AL2.0,LGPL2.1}", "DebugProbesKt.bin")
+            excludes += listOf("/META-INF/{AL2.0,LGPL2.1}", "DebugProbesKt.bin", "META-INF/*.version")
         }
     }
 }

@@ -1137,12 +1137,17 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let f_xs = c.font(px(11), false);
     let pad = px(6);
 
-    let shortcuts: [(&str, &str); 5] = [
-        (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), "Ctrl+Alt+Shift+Z"),
-        (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc")),
-        (tr("退出远程会话", "Close remote session"), "Ctrl+Alt+Shift+Q"),
-        (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9"),
-        (tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), "Ctrl+Alt+End"),
+    use crate::hotkeys::Action;
+    let keys = crate::window::viewer_hotkeys();
+    let label = |action| keys.get(action).map_or_else(|| tr("已禁用", "Disabled").to_owned(), |h| h.to_string());
+    let shortcuts = [
+        (tr("老板模式", "Boss mode"), label(Action::Boss)),
+        (tr("全屏 / 退出全屏", "Toggle fullscreen"), label(Action::Fullscreen)),
+        (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), label(Action::Release)),
+        (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc").to_owned()),
+        (tr("退出远程会话", "Close remote session"), label(Action::Quit)),
+        (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9".to_owned()),
+        (tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), label(Action::Sas)),
     ];
     let tips: [&str; 2] = [
         tr("全屏：点击顶部白条展开工具栏，可左右拖动", "Fullscreen: click top pill to expand, drag to move"),
@@ -1206,7 +1211,7 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let rh = px(28);
     let pill_h = px(20);
     for (label, key) in shortcuts {
-        let kw = c.text_width(key, f_xs) + px(12);
+        let kw = c.text_width(&key, f_xs) + px(12);
         let kl = w - pad - px(8) - kw;
         let kt = y + (rh - pill_h) / 2;
         elems.push(MonElem::Text {
@@ -1270,6 +1275,7 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     let f = c.font(px(13), false);
     let f_xs = c.font(px(11), false);
     let pad = px(6);
+    let sas = crate::window::viewer_hotkeys().get(crate::hotkeys::Action::Sas).map(|h| h.to_string());
     let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
     if look.input {
         items.push((
@@ -1283,7 +1289,7 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
         items.push((
             ActionIconKind::SendSas,
             tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
-            Some("Ctrl+Alt+End"),
+            sas.as_deref(),
             MonAction::MoreSendSas,
         ));
     }

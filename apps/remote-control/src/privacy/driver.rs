@@ -6,7 +6,8 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 use windows::Win32::{
     Devices::Display::{
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_PATH_INFO, QDC_ALL_PATHS,
         SDC_ALLOW_CHANGES, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
     },
     Foundation::{ERROR_SUCCESS, LPARAM, LRESULT, POINTL, WPARAM},
@@ -37,7 +38,8 @@ pub(crate) fn confirmed_headless(vd: Option<&VirtualDisplayManager>) -> Result<b
     crate::desktop::follow()?;
     let (paths, _) = query_active_config()?;
     let managed = vd.map(VirtualDisplayManager::list).unwrap_or_default();
-    Ok(paths.iter().all(|p| is_headless_placeholder_path(p) || path_is_virtual(p, &managed)))
+    let (all, _) = ccd::query_display_config_raw(QDC_ALL_PATHS)?;
+    Ok(super::recovery::confirmed_headless_now(&paths, &all, &managed))
 }
 
 /// An unrecognized target blocks auto-creation, but cannot justify deleting a working output.
@@ -127,6 +129,85 @@ pub(super) fn path_is_virtual(path: &DISPLAYCONFIG_PATH_INFO, vdisps: &[VirtualD
     vdisps
         .iter()
         .any(|v| same_luid(v.adapter_luid, path.targetInfo.adapterId) && v.target_id == path.targetInfo.id)
+}
+
+pub(super) fn virtual_output(path: &DISPLAYCONFIG_PATH_INFO, managed: &[VirtualDisplayInfo]) -> bool {
+    path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+        || path_is_virtual(path, managed)
+}
+
+/// Identify an unclaimed output by its adapter devnode, not its monitor name
+/// or the generic INDIRECT_VIRTUAL connection technology.
+pub(super) fn is_sudovda_adapter(luid: windows::Win32::Foundation::LUID) -> Result<bool> {
+    use windows::{
+        Win32::{
+            Devices::{
+                DeviceAndDriverInstallation::{
+                    SP_DEVICE_INTERFACE_DATA, SP_DEVINFO_DATA, SPDRP_HARDWAREID,
+                    SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
+                    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
+                    SetupDiOpenDeviceInterfaceW,
+                },
+                Display::{
+                    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+                    DISPLAYCONFIG_DEVICE_INFO_HEADER, DisplayConfigGetDeviceInfo,
+                },
+            },
+            Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+        },
+        core::PCWSTR,
+    };
+
+    let mut adapter = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: luid,
+            id: 0,
+        },
+        ..Default::default()
+    };
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut adapter.header) };
+    if status != ERROR_SUCCESS.0 as i32 { bail!("Could not identify indirect display adapter: {status}"); }
+    if !adapter.adapterDevicePath.contains(&0) || adapter.adapterDevicePath[0] == 0 {
+        bail!("Indirect display adapter returned an invalid device path");
+    }
+    let set = unsafe { SetupDiCreateDeviceInfoList(None, None)? };
+    let result = (|| -> Result<bool> {
+        let mut interface = SP_DEVICE_INTERFACE_DATA {
+            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        let mut device = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let mut bytes = 0;
+        unsafe {
+            SetupDiOpenDeviceInterfaceW(set, PCWSTR(adapter.adapterDevicePath.as_ptr()), 0, Some(&mut interface))?;
+            // SetupAPI fills DeviceInfoData even when no interface-detail buffer is requested.
+            if let Err(e) = SetupDiGetDeviceInterfaceDetailW(set, &interface, None, 0, None, Some(&mut device))
+                && e.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() { return Err(e.into()); }
+            if let Err(e) = SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_HARDWAREID, None, None, Some(&mut bytes))
+                && e.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() { return Err(e.into()); }
+        }
+        let mut hwids = vec![0; bytes as usize];
+        unsafe { SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_HARDWAREID, None, Some(&mut hwids), None)?; }
+        Ok(sudovda_hwids(&hwids))
+    })();
+    let cleanup = unsafe { SetupDiDestroyDeviceInfoList(set) };
+    let found = result?;
+    cleanup?;
+    Ok(found)
+}
+
+pub(super) fn sudovda_hwids(bytes: &[u8]) -> bool {
+    let words: Vec<_> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    words.split(|&c| c == 0).any(|id| {
+        let id = String::from_utf16_lossy(id);
+        id.eq_ignore_ascii_case(crate::vdisplay_driver::SUDOVDA_HWID)
+            || id.eq_ignore_ascii_case("SudoVDA")
+    })
 }
 
 pub(crate) fn only_managed_virtual_outputs(paths: &[DISPLAYCONFIG_PATH_INFO], managed: &[VirtualDisplayInfo]) -> bool {
@@ -310,7 +391,11 @@ pub(super) fn confirmed_private_path<'a>(paths: &'a [DISPLAYCONFIG_PATH_INFO], d
 /// Never classify an unknown/forced target as safe to stream. If any non-managed
 /// output is active, suppress it temporarily and verify a fresh CCD snapshot.
 pub(super) fn ensure_private_output(vd: &VirtualDisplayManager, id: &str, can_restore_outputs: bool) -> Result<()> {
-    confirm_or_suppress(can_restore_outputs, || {
+    let can_suppress = can_restore_outputs || query_active_config().is_ok_and(|(paths, _)| {
+        let displays = vd.list();
+        paths.iter().all(|p| is_headless_placeholder_path(p) || virtual_output(p, &displays))
+    });
+    confirm_or_suppress(can_suppress, || {
         let displays = vd.list();
         let (paths, _) = query_active_config()?;
         if needs_privacy_reapply_after_sibling_close(true, &paths, &displays) { return Ok(false); }

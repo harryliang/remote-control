@@ -188,13 +188,6 @@ data class MonitorInfo(
 ) {
     val scaleLabel: String get() = if (dpiPercent > 0) " · $dpiPercent%" else ""
 
-    val displayTitle: String
-        get() = when {
-            isVirtual -> if (slot > 0) "虚拟屏 $slot" else "虚拟屏 ${index + 1}"
-            primary -> "主屏 ${index + 1}"
-            else -> "屏幕 ${index + 1}"
-        }
-
     val kindLabel: String
         get() = when (kind) {
             VDISP_KIND_PERSISTENT -> "常驻"

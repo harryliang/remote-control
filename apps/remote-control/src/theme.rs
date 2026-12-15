@@ -133,9 +133,8 @@ pub fn refresh_transparency() -> bool {
 
 #[cfg(windows)]
 fn read_system_transparency() -> bool {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        .and_then(|k| k.get_value::<u32, _>("EnableTransparency"))
+    crate::reg::Key::open(crate::reg::HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|k| k.dword("EnableTransparency"))
         .map_or(true, |v| v != 0)
 }
 
@@ -149,9 +148,8 @@ pub fn glass() -> bool {
 
 #[cfg(windows)]
 fn win_build() -> u32 {
-    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
-        .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber"))
+    crate::reg::Key::open(crate::reg::HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .and_then(|k| k.text("CurrentBuildNumber"))
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
@@ -380,9 +378,7 @@ pub struct DerivedTheme {
     pub accent_hi: [u8; 3],
     pub accent_lo: [u8; 3],
     pub btn_primary: [u8; 3],
-    pub btn_primary_lo: [u8; 3],
     pub btn_hover: [u8; 3],
-    pub btn_hover_lo: [u8; 3],
     pub on_accent: [u8; 3],
     pub shadow: [u8; 3],
 }
@@ -479,9 +475,7 @@ pub fn derive_theme(axes: ThemeAxes, light: bool) -> DerivedTheme {
         accent_hi: oklch_rgb(if light { 0.600 } else { 0.790 }, acc_c, h1),
         accent_lo: oklch_rgb(if light { 0.440 } else { 0.650 }, acc_c, h1),
         btn_primary,
-        btn_primary_lo: btn_primary,
         btn_hover,
-        btn_hover_lo: btn_hover,
         on_accent,
         shadow: oklch_rgb(if light { 0.30 } else { 0.10 }, 0.075 * v, h1),
     }
@@ -569,9 +563,8 @@ pub fn refresh_light() -> bool {
 
 #[cfg(windows)]
 fn read_system_light() -> bool {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+    crate::reg::Key::open(crate::reg::HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|k| k.dword("AppsUseLightTheme"))
         .is_ok_and(|v| v != 0)
 }
 

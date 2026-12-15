@@ -117,8 +117,6 @@ unsafe extern "C" {
     pub fn CFStringGetLength(s: CFStringRef) -> isize;
     pub fn CFStringGetCString(s: CFStringRef, buf: *mut u8, size: isize, encoding: u32) -> bool;
     pub fn CFStringGetMaximumSizeForEncoding(len: isize, encoding: u32) -> isize;
-    pub fn CFDataGetLength(d: CFTypeRef) -> isize;
-    pub fn CFDataGetBytePtr(d: CFTypeRef) -> *const u8;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -190,8 +188,6 @@ unsafe extern "C" {
         out: *mut CMFormatDescriptionRef,
     ) -> OSStatus;
     pub fn CMVideoFormatDescriptionGetDimensions(desc: CMFormatDescriptionRef) -> CMVideoDimensions;
-    pub fn CMClockGetHostTimeClock() -> *mut c_void;
-    pub fn CMClockGetTime(clock: *mut c_void) -> CMTime;
 }
 
 #[repr(C)]
@@ -230,8 +226,6 @@ unsafe extern "C" {
     pub fn CVPixelBufferGetBytesPerRow(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
-    pub fn CVPixelBufferGetPixelFormatType(pb: CVPixelBufferRef) -> u32;
-    pub fn CVBufferSetAttachment(buf: CVPixelBufferRef, key: CFStringRef, value: CFTypeRef, mode: u32);
 }
 
 pub type VTCompressionOutputCallback =
@@ -319,7 +313,6 @@ unsafe extern "C" {
         info_out: *mut u32,
     ) -> OSStatus;
     pub fn VTDecompressionSessionWaitForAsynchronousFrames(session: VTDecompressionSessionRef) -> OSStatus;
-    pub fn VTDecompressionSessionCanAcceptFormatDescription(session: VTDecompressionSessionRef, desc: CMFormatDescriptionRef) -> bool;
     pub fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
     pub fn VTIsHardwareDecodeSupported(codec: u32) -> bool;
 }
@@ -424,9 +417,4 @@ impl Default for Dict {
     fn default() -> Self {
         Dict::new()
     }
-}
-
-/// Seconds on the host clock (the one CoreMedia and ScreenCaptureKit stamp with).
-pub fn host_clock_now() -> CMTime {
-    unsafe { CMClockGetTime(CMClockGetHostTimeClock()) }
 }

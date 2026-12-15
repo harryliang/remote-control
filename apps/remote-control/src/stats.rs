@@ -20,3 +20,6 @@ pub fn now_us() -> u64 {
 
 /// No `log!` lines: stdout carries a remote command's output (`term`).
 pub static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Send diagnostics to stderr when stdout is reserved for audio IPC.
+pub static LOG_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

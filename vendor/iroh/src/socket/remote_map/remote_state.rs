@@ -465,8 +465,9 @@ impl RemoteStateActor {
     /// managed by this actor currently lacks a direct IP path.
     fn has_client_without_ip(&self) -> bool {
         self.connections.values().any(|c| {
-            c.handle.upgrade().is_some_and(|conn| conn.side().is_client())
-                && !c.paths.values().any(|a| a.is_ip())
+            c.handle.upgrade().is_some_and(|conn| {
+                conn.side().is_client() && conn.close_reason().is_none()
+            }) && !c.paths.values().any(|a| a.is_ip())
         })
     }
 
@@ -690,10 +691,19 @@ impl RemoteStateActor {
             }
         }
 
-        if is_major {
-            if self.has_client_without_ip() {
-                self.state.direct_retries_left = INITIAL_DIRECT_RETRIES;
-            }
+        let backing_off = self
+            .state
+            .last_holepunch
+            .as_ref()
+            .is_some_and(|attempt| !attempt.retry_delay.is_zero());
+        if backing_off {
+            self.state.last_holepunch = None;
+            self.state.scheduled_holepunch = None;
+        }
+        if is_major && self.has_client_without_ip() {
+            self.state.direct_retries_left = INITIAL_DIRECT_RETRIES;
+        }
+        if is_major || backing_off {
             self.trigger_holepunching();
         }
     }
@@ -749,11 +759,21 @@ impl RemoteStateActor {
         if let Some(conn_state) = self.connections.remove(&conn_id) {
             self.state.metrics.num_conns_closed.inc();
             conn_state.path_state.close(closed);
+            let remaining = self.connections.values().flat_map(|state| state.paths.values());
+            abandon_closed_connection_paths(&mut self.state.paths, conn_state.paths.values(), remaining);
         }
         if self.connections.is_empty() {
             trace!("last connection closed - clearing selected_path");
             self.state.selected_path = None;
             self.state.direct_retries_left = 0;
+            self.state.last_holepunch = None;
+            self.state.scheduled_holepunch = None;
+        } else if self.state.last_holepunch.as_ref().is_some_and(|attempt| {
+            attempt.conn_id == conn_id && !attempt.retry_delay.is_zero()
+        }) {
+            self.state.last_holepunch = None;
+            self.state.scheduled_holepunch = None;
+            self.trigger_holepunching();
         }
     }
 
@@ -786,66 +806,54 @@ impl RemoteStateActor {
             return;
         }
 
-        let Some(conn) = self
+        let clients = self
             .connections
             .iter()
             .filter_map(|(id, state)| state.handle.upgrade().map(|conn| (*id, conn)))
-            .filter(|(_, conn)| conn.side().is_client())
-            .min_by_key(|(id, _)| *id)
-            .map(|(_, conn)| conn)
-        else {
-            trace!("not holepunching: no client connection");
-            return;
-        };
-        let remote_candidates = match conn.get_remote_nat_traversal_addresses() {
-            Ok(addrs) => BTreeSet::from_iter(addrs),
-            Err(err) => {
-                warn!("failed to get nat candidate addresses: {err:#}");
-                return;
-            }
-        };
-        let local_candidates = self.state.local_candidates();
-        let new_candidates = self
-            .state
-            .last_holepunch
-            .as_ref()
-            .map(|last_hp| {
-                // Addrs are allowed to disappear, but if there are new ones we need to
-                // holepunch again.
-                trace!(
-                    ?last_hp,
-                    ?local_candidates,
-                    ?remote_candidates,
-                    "candidates to holepunch?"
-                );
-                !remote_candidates.is_subset(&last_hp.remote_candidates)
-                    || !local_candidates.is_subset(&last_hp.local_candidates)
-            })
-            .unwrap_or(true);
-        if !new_candidates && let Some(ref last_hp) = self.state.last_holepunch {
-            let next_hp = last_hp.when + HOLEPUNCH_ATTEMPTS_INTERVAL;
-            let now = Instant::now();
-            if next_hp > now {
-                trace!(scheduled_in = ?(next_hp - now), "not holepunching: no new addresses");
-                self.state.scheduled_holepunch = Some(next_hp);
-                return;
-            }
-        }
+            .filter(|(_, conn)| conn.side().is_client() && conn.close_reason().is_none())
+            .collect();
+        let initiators =
+            holepunch_initiators(clients, |conn| match conn.get_remote_nat_traversal_addresses() {
+                Ok(addrs) => Some(
+                    addrs
+                        .into_iter()
+                        .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+                        .collect(),
+                ),
+                Err(err) => {
+                    debug!("failed to get nat candidate addresses: {err:#}");
+                    None
+                }
+            });
 
-        if self.state.do_holepunching(conn) {
-            let has_client_without_ip = self.has_client_without_ip();
-            let when = self
-                .state
-                .last_holepunch
-                .as_ref()
-                .map(|h| h.when)
-                .unwrap_or_else(Instant::now);
-            schedule_next_direct_retry(
-                &mut self.state.direct_retries_left,
-                &mut self.state.scheduled_holepunch,
-                has_client_without_ip,
-                when,
-            );
+        for (conn_id, conn, remote_candidates) in initiators {
+            let local_candidates = self.state.local_candidates();
+            let mut retry_delay = Duration::ZERO;
+            if let Some(last) = &self.state.last_holepunch
+                && let Some(next_hp) = last.next_attempt(conn_id, &local_candidates, &remote_candidates)
+            {
+                retry_delay = last.retry_delay;
+                if next_hp > Instant::now() {
+                    self.state.scheduled_holepunch = Some(next_hp);
+                    return;
+                }
+            }
+
+            self.state.scheduled_holepunch = None;
+            match self.state.do_holepunching(conn_id, conn, local_candidates, remote_candidates, retry_delay) {
+                HolepunchOutcome::Closed => continue,
+                HolepunchOutcome::Skipped => return,
+                HolepunchOutcome::Started(when) => {
+                    let has_client_without_ip = self.has_client_without_ip();
+                    schedule_next_direct_retry(
+                        &mut self.state.direct_retries_left,
+                        &mut self.state.scheduled_holepunch,
+                        has_client_without_ip,
+                        when,
+                    );
+                    return;
+                }
+            }
         }
     }
 
@@ -888,13 +896,11 @@ impl RemoteStateActor {
                 // paths are tracked by remote address only (we ignore the local
                 // IP). Therefore, we mark a remote addr as abandoned in the remote-global
                 // state only once no connections have any path to that remote addr.
-                if !conn_state
-                    .paths
-                    .values()
-                    .any(|tuple| tuple.remote() == network_path.remote())
-                {
-                    self.state.paths.abandoned_path(&network_path.remote());
-                }
+                abandon_unused_remote_path(
+                    &mut self.state.paths,
+                    &network_path.remote(),
+                    self.connections.values().flat_map(|state| state.paths.values()),
+                );
 
                 event!(
                     target: "iroh::_events::path::abandoned",
@@ -1270,11 +1276,16 @@ impl State {
 
     /// Unconditionally perform holepunching.
     ///
-    /// Returns `true` if a NAT traversal round was initiated.
     #[instrument(skip_all)]
-    fn do_holepunching(&mut self, conn: noq::Connection) -> bool {
+    fn do_holepunching(
+        &mut self,
+        conn_id: ConnId,
+        conn: noq::Connection,
+        local_candidates: BTreeSet<SocketAddr>,
+        observed_remote_candidates: BTreeSet<SocketAddr>,
+        retry_delay: Duration,
+    ) -> HolepunchOutcome {
         self.metrics.holepunch_attempts.inc();
-        let local_candidates = self.local_candidates();
         match conn.initiate_nat_traversal_round() {
             Ok(remote_candidates) => {
                 let remote_candidates = remote_candidates
@@ -1288,32 +1299,41 @@ impl State {
                     ?local_candidates,
                     ?remote_candidates,
                 );
+                let when = Instant::now();
                 self.last_holepunch = Some(HolepunchAttempt {
-                    when: Instant::now(),
+                    conn_id,
+                    when,
                     local_candidates,
                     remote_candidates,
+                    retry_delay: Duration::ZERO,
                 });
-                true
+                HolepunchOutcome::Started(when)
             }
             Err(err) => {
                 debug!("failed to initiate NAT traversal: {err:#}");
                 use noq_proto::n0_nat_traversal::Error;
                 match err {
-                    Error::Closed
-                    | Error::TooManyAddresses
+                    Error::Closed => return HolepunchOutcome::Closed,
+                    Error::TooManyAddresses
                     | Error::WrongConnectionSide
                     | Error::ExtensionNotNegotiated => {
                         // Fatal, no need to retry for now
                     }
                     Error::Multipath(_) | Error::NotEnoughAddresses => {
-                        // Retry in a bit
-                        let now = Instant::now();
-                        let next_hp = now + Duration::from_millis(100);
-                        trace!(scheduled_in = ?(next_hp - now), "holepunching retry");
-                        self.scheduled_holepunch = Some(next_hp);
+                        let when = Instant::now();
+                        let retry_delay = next_holepunch_retry_delay(retry_delay);
+                        trace!(scheduled_in = ?retry_delay, "holepunching retry");
+                        self.scheduled_holepunch = Some(when + retry_delay);
+                        self.last_holepunch = Some(HolepunchAttempt {
+                            conn_id,
+                            when,
+                            local_candidates,
+                            remote_candidates: observed_remote_candidates,
+                            retry_delay,
+                        });
                     }
                 }
-                false
+                HolepunchOutcome::Skipped
             }
         }
     }
@@ -1621,12 +1641,21 @@ pub(crate) enum RemoteStateMessage {
     ClearIpAddrs(oneshot::Sender<()>),
 }
 
+enum HolepunchOutcome {
+    Started(Instant),
+    Closed,
+    Skipped,
+}
+
 /// Information about a holepunch attempt.
 ///
 /// Addresses are always stored in canonical form.
 #[derive(Debug)]
 struct HolepunchAttempt {
+    conn_id: ConnId,
     when: Instant,
+    /// Zero for an initiated round, or the backoff after a transient error.
+    retry_delay: Duration,
     /// The set of local addresses which could take part in holepunching.
     ///
     /// This does not mean every address here participated in the holepunching.  E.g. we
@@ -1640,6 +1669,28 @@ struct HolepunchAttempt {
     ///
     /// Like [`Self::local_candidates`] we may not have used them.
     remote_candidates: BTreeSet<SocketAddr>,
+}
+
+impl HolepunchAttempt {
+    /// Losing candidates does not accelerate retries; gaining one does.
+    fn next_attempt(
+        &self,
+        conn_id: ConnId,
+        local: &BTreeSet<SocketAddr>,
+        remote: &BTreeSet<SocketAddr>,
+    ) -> Option<Instant> {
+        if !self.retry_delay.is_zero() && self.conn_id != conn_id {
+            return None;
+        }
+        (local.is_subset(&self.local_candidates) && remote.is_subset(&self.remote_candidates))
+            .then(|| {
+                self.when + if self.retry_delay.is_zero() {
+                    HOLEPUNCH_ATTEMPTS_INTERVAL
+                } else {
+                    self.retry_delay
+                }
+            })
+    }
 }
 
 /// Newtype to track Connections.
@@ -1788,6 +1839,54 @@ fn should_close_ip_path(
     keep_ip_id: Option<PathId>,
 ) -> bool {
     path_fourtuple.is_ip() && Some(path_id) != keep_ip_id && path_fourtuple != selected
+}
+
+/// Prefer the oldest live client with usable candidates. Keep one empty client
+/// as a fallback so the existing transient retry still covers candidate races.
+fn holepunch_initiators<C>(
+    mut clients: SmallVec<[(ConnId, C); 4]>,
+    mut candidates: impl FnMut(&C) -> Option<BTreeSet<SocketAddr>>,
+) -> impl Iterator<Item = (ConnId, C, BTreeSet<SocketAddr>)> {
+    clients.sort_unstable_by_key(|(id, _)| *id);
+    let mut clients = clients.into_iter();
+    let mut empty = None;
+    std::iter::from_fn(move || {
+        for (id, conn) in clients.by_ref() {
+            if let Some(addrs) = candidates(&conn) {
+                if !addrs.is_empty() {
+                    return Some((id, conn, addrs));
+                }
+                if empty.is_none() {
+                    empty = Some((id, conn, addrs));
+                }
+            }
+        }
+        empty.take()
+    })
+}
+
+fn next_holepunch_retry_delay(previous: Duration) -> Duration {
+    (previous * 2).clamp(Duration::from_millis(100), UPGRADE_INTERVAL)
+}
+
+fn abandon_unused_remote_path<'a>(
+    paths: &mut RemotePathState,
+    remote: &transports::Addr,
+    mut open: impl Iterator<Item = &'a transports::FourTuple>,
+) {
+    if !open.any(|tuple| &tuple.remote() == remote) {
+        paths.abandoned_path(remote);
+    }
+}
+
+fn abandon_closed_connection_paths<'a>(
+    paths: &mut RemotePathState,
+    closed: impl Iterator<Item = &'a transports::FourTuple>,
+    remaining: impl Iterator<Item = &'a transports::FourTuple> + Clone,
+) {
+    for remote in closed.map(|tuple| tuple.remote()).collect::<FxHashSet<_>>() {
+        abandon_unused_remote_path(paths, &remote, remaining.clone());
+    }
 }
 
 /// remote-control patch: consumes one bounded initial direct-upgrade retry and schedules
@@ -2270,6 +2369,118 @@ mod tests {
             }),
             Some(p_b)
         );
+    }
+
+    #[test]
+    fn transient_holepunch_backoff_caps_and_new_candidates_bypass_it() {
+        let t0 = Instant::now();
+        let known = BTreeSet::from(["192.0.2.1:1234".parse().unwrap()]);
+        let fresh = BTreeSet::from(["192.0.2.2:1234".parse().unwrap()]);
+        let conn_id = ConnId(1);
+        let mut attempt = HolepunchAttempt {
+            conn_id,
+            when: t0,
+            retry_delay: Duration::ZERO,
+            local_candidates: known.clone(),
+            remote_candidates: BTreeSet::new(),
+        };
+        assert_eq!(attempt.next_attempt(conn_id, &known, &BTreeSet::new()), Some(t0 + HOLEPUNCH_ATTEMPTS_INTERVAL));
+        for millis in [100, 200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 51_200, 60_000, 60_000] {
+            attempt.retry_delay = next_holepunch_retry_delay(attempt.retry_delay);
+            assert_eq!(attempt.next_attempt(conn_id, &known, &BTreeSet::new()), Some(t0 + Duration::from_millis(millis)));
+        }
+        assert_eq!(attempt.next_attempt(conn_id, &BTreeSet::new(), &BTreeSet::new()), Some(t0 + UPGRADE_INTERVAL));
+        assert_eq!(attempt.next_attempt(conn_id, &fresh, &BTreeSet::new()), None);
+        assert_eq!(attempt.next_attempt(conn_id, &known, &fresh), None);
+    }
+
+    #[test]
+    fn holepunch_uses_first_usable_client_and_stops_searching() {
+        let addr = "192.0.2.1:1234".parse().unwrap();
+        let mut checked = Vec::new();
+        let chosen = holepunch_initiators(
+            [4, 3, 1, 2].into_iter().map(|id| (ConnId(id), id)).collect(),
+            |id| {
+                checked.push(*id);
+                match *id {
+                    1 => None,
+                    2 => Some(BTreeSet::new()),
+                    _ => Some(BTreeSet::from([addr])),
+                }
+            },
+        ).next();
+        assert_eq!(checked, [1, 2, 3]);
+        assert_eq!(chosen, Some((ConnId(3), 3, BTreeSet::from([addr]))));
+        assert_eq!(
+            holepunch_initiators(smallvec![(ConnId(2), 2), (ConnId(1), 1)], |_| Some(BTreeSet::new())).next(),
+            Some((ConnId(1), 1, BTreeSet::new()))
+        );
+    }
+
+    #[test]
+    fn remote_path_is_abandoned_only_after_last_connection_loses_it() {
+        let remote = transports::Addr::Ip("192.0.2.1:1234".parse().unwrap());
+        let other = transports::FourTuple::from_remote(transports::Addr::Ip("192.0.2.2:1234".parse().unwrap()));
+        let same_remote = transports::FourTuple::from_remote(remote.clone());
+        let mut paths = RemotePathState::new(Arc::new(SocketMetrics::default()));
+        paths.insert_open_path(remote.clone(), Source::App);
+
+        abandon_unused_remote_path(&mut paths, &remote, [&other, &same_remote].into_iter());
+        assert!(paths.is_open(&remote));
+        abandon_unused_remote_path(&mut paths, &remote, [&other].into_iter());
+        assert!(!paths.is_open(&remote));
+    }
+
+    #[test]
+    fn successor_skips_another_connection_transient_backoff_but_not_success_cadence() {
+        let t0 = Instant::now();
+        let addrs = BTreeSet::from(["192.0.2.1:1234".parse().unwrap()]);
+        let mut failed = HolepunchAttempt {
+            conn_id: ConnId(1),
+            when: t0,
+            retry_delay: UPGRADE_INTERVAL,
+            local_candidates: addrs.clone(),
+            remote_candidates: addrs.clone(),
+        };
+        assert_eq!(failed.next_attempt(ConnId(1), &addrs, &addrs), Some(t0 + UPGRADE_INTERVAL));
+        assert_eq!(failed.next_attempt(ConnId(2), &addrs, &addrs), None);
+        failed.retry_delay = Duration::ZERO;
+        assert_eq!(failed.next_attempt(ConnId(2), &addrs, &addrs), Some(t0 + HOLEPUNCH_ATTEMPTS_INTERVAL));
+    }
+
+    #[test]
+    fn initiator_sequence_has_a_successor_after_a_close_race() {
+        let addr = "192.0.2.1:1234".parse().unwrap();
+        let mut initiators = holepunch_initiators(
+            smallvec![(ConnId(3), 3), (ConnId(2), 2), (ConnId(1), 1)],
+            |conn| Some(if *conn == 2 { BTreeSet::new() } else { BTreeSet::from([addr]) }),
+        );
+        assert_eq!(initiators.next().unwrap().0, ConnId(1));
+        assert_eq!(initiators.next().unwrap().0, ConnId(3));
+        assert_eq!(initiators.next().unwrap().0, ConnId(2));
+        assert!(initiators.next().is_none());
+    }
+
+    #[test]
+    fn closing_a_connection_abandons_only_its_last_remote_paths() {
+        let shared = transports::Addr::Ip("192.0.2.1:1234".parse().unwrap());
+        let unique = transports::Addr::Ip("192.0.2.2:1234".parse().unwrap());
+        let shared_path = transports::FourTuple::from_remote(shared.clone());
+        let unique_path = transports::FourTuple::from_remote(unique.clone());
+        let mut paths = RemotePathState::new(Arc::new(SocketMetrics::default()));
+        paths.insert_open_path(shared.clone(), Source::App);
+        paths.insert_open_path(unique.clone(), Source::App);
+
+        abandon_closed_connection_paths(
+            &mut paths,
+            [&shared_path, &unique_path].into_iter(),
+            [&shared_path].into_iter(),
+        );
+        assert!(paths.is_open(&shared));
+        assert!(!paths.is_open(&unique));
+
+        abandon_closed_connection_paths(&mut paths, [&shared_path].into_iter(), std::iter::empty());
+        assert!(!paths.is_open(&shared));
     }
 
     #[test]

@@ -24,6 +24,8 @@ mod node;
 #[cfg_attr(unix, path = "unix/pipe.rs")]
 mod pipe;
 mod proto;
+#[cfg(windows)]
+mod reg;
 mod release;
 #[cfg_attr(target_os = "macos", path = "mac/service.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/service.rs")]
@@ -53,13 +55,15 @@ pub mod audio {
 #[path = "linux/headless.rs"]
 mod headless;
 
-/// `log!(...)`: one line to the active log file (or stdout) with the seconds since start.
+/// `log!(...)`: one timestamped line to stderr in audio-agent mode, otherwise to the log file or stdout.
 #[macro_export]
 macro_rules! log {
     ($($t:tt)*) => {{
         if !$crate::stats::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
             let line = format!("[{:>8.3}] {}", $crate::stats::now_us() as f64 / 1e6, format!($($t)*));
-            if !$crate::service::write_log_line(&line) {
+            if $crate::stats::LOG_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("{line}");
+            } else if !$crate::service::write_log_line(&line) {
                 println!("{line}");
             }
         }
@@ -528,7 +532,16 @@ fn main() -> Result<()> {
         } else {
             tracing_subscriber::filter::LevelFilter::WARN
         });
-    tracing_subscriber::fmt().with_max_level(level).init();
+    #[cfg(win_mac_desktop)]
+    let audio_agent = matches!(parsed.cmd, Some(Cmd::Desktop(DesktopCmd::AudioAgent)));
+    #[cfg(not(win_mac_desktop))]
+    let audio_agent = false;
+    let tracing = tracing_subscriber::fmt().with_max_level(level);
+    if audio_agent {
+        tracing.with_writer(std::io::stderr).init();
+    } else {
+        tracing.init();
+    }
     stats::now_us();
     setup_process();
     #[cfg(feature = "desktop")]

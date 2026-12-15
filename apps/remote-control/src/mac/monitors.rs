@@ -213,10 +213,6 @@ pub fn set_wanted_id(sel: &Selection, id: Option<String>, trigger_switch: bool) 
     }
 }
 
-pub fn has_physical(sel: &Selection) -> bool {
-    !sel.0.lock().unwrap().list.is_empty()
-}
-
 pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
     let list: Vec<MonitorDesc> = enumerate().into_iter().map(|(_, m)| m).collect();
     let mut s = sel.0.lock().unwrap();

@@ -772,3 +772,114 @@ fn recovery_filters_only_observed_unavailable_targets_and_checks_current_layout(
     assert!(!accepted_layout(&[vda], &[], &[down, vda], &[], Some(&vda)));
     assert!(!accepted_layout(&[], &[], &[], &[], None));
 }
+
+#[test]
+fn issue11_headless_indirect_virtual_never_deadlocks_recovery() {
+    use super::driver::virtual_output;
+    use super::recovery::check_saved_layout_with_all;
+    use windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED;
+
+    let mut indirect_virtual = DISPLAYCONFIG_PATH_INFO::default();
+    indirect_virtual.targetInfo.adapterId = LUID { LowPart: 0x81234, HighPart: 0 };
+    indirect_virtual.targetInfo.id = 256;
+    indirect_virtual.targetInfo.targetAvailable = true.into();
+    indirect_virtual.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+    indirect_virtual.targetInfo.Anonymous.modeInfoIdx = 1;
+
+    let mut wired = indirect_virtual;
+    wired.targetInfo.id = 257;
+    wired.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED;
+
+    let mut source = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, ..Default::default() };
+    source.Anonymous.sourceMode.width = 1920;
+    source.Anonymous.sourceMode.height = 1080;
+    let modes = [source, fixture_signal(indirect_virtual.targetInfo.adapterId, 256)];
+
+    // Unmanaged INDIRECT_VIRTUAL is virtual (never miscounted as had_physical=true),
+    // while INDIRECT_WIRED remains physical.
+    assert!(virtual_output(&indirect_virtual, &[]));
+    assert!(!virtual_output(&wired, &[]));
+
+    // Even if a legacy marker saved an INDIRECT_VIRTUAL path (with or without a now-disconnected
+    // physical output), a confirmed-headless live state with that virtual path gone must succeed.
+    let mut headless_placeholder = wired;
+    headless_placeholder.targetInfo.targetAvailable = false.into();
+    assert!(check_saved_layout_with_all(
+        &[indirect_virtual],
+        &modes,
+        &[headless_placeholder],
+        &[],
+        &[],
+        Some(&[headless_placeholder]),
+    ).is_ok());
+    assert!(check_saved_layout_with_all(
+        &[wired, indirect_virtual],
+        &modes,
+        &[headless_placeholder],
+        &[],
+        &[],
+        Some(&[headless_placeholder]),
+    ).is_ok());
+}
+#[test]
+fn issue11_headless_snapshot_omits_virtual_and_placeholder_modes() {
+    let mut vda = DISPLAYCONFIG_PATH_INFO::default();
+    vda.targetInfo.targetAvailable = true.into();
+    vda.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+    let placeholder = DISPLAYCONFIG_PATH_INFO::default();
+    let (paths, modes) = physical_recovery_snapshot(&[vda, placeholder], &[DISPLAYCONFIG_MODE_INFO::default()], &[]);
+    assert!(paths.is_empty() && modes.is_empty());
+    assert!(super::recovery::confirmed_headless_now(&[vda], &[vda, placeholder], &[]));
+    assert!(!super::recovery::confirmed_headless_now(&[vda], &[], &[]));
+    assert!(super::recovery::check_saved_layout_with_all(&[vda], &[], &[vda], &[], &[], None).is_err());
+}
+
+#[test]
+fn issue11_only_exact_sudovda_hardware_id_matches() {
+    let hwids = |ids: &str| ids.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    assert!(super::driver::sudovda_hwids(&hwids("other\0ROOT\\SUDOMAKER\\SUDOVDA\0\0")));
+    assert!(super::driver::sudovda_hwids(&hwids("SudoVDA\0\0")));
+    for other in ["ROOT\\PARSEC\\VDD", "ROOT\\SUNSHINE\\VDD", "ROOT\\IDDSAMPLEDRIVER", "ROOT\\SUDOMAKER\\SUDOVDA-OTHER"] {
+        assert!(!super::driver::sudovda_hwids(&hwids(other)));
+    }
+}
+
+#[test]
+fn issue11_virtual_between_physical_monitors_preserves_positions() {
+    use windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+
+    let adapter = LUID { LowPart: 1, HighPart: 0 };
+    let v_adapter = LUID { LowPart: 2, HighPart: 0 };
+    let mk_path = |luid, id, tech, src_idx, tgt_idx| {
+        let mut p = DISPLAYCONFIG_PATH_INFO::default();
+        p.sourceInfo.adapterId = luid;
+        p.sourceInfo.id = id;
+        p.sourceInfo.Anonymous.modeInfoIdx = src_idx;
+        p.targetInfo.adapterId = luid;
+        p.targetInfo.id = id;
+        p.targetInfo.targetAvailable = true.into();
+        p.targetInfo.outputTechnology = tech;
+        p.targetInfo.Anonymous.modeInfoIdx = tgt_idx;
+        p
+    };
+    let mk_src = |luid, id, x| {
+        let mut m = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, adapterId: luid, id, ..Default::default() };
+        m.Anonymous.sourceMode.width = 1920;
+        m.Anonymous.sourceMode.height = 1080;
+        m.Anonymous.sourceMode.position.x = x;
+        m
+    };
+
+    let p1 = mk_path(adapter, 1, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, 0, 1);
+    let v = mk_path(v_adapter, 10, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, 2, 3);
+    let p2 = mk_path(adapter, 2, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, 4, 5);
+    let paths = [p1, v, p2];
+    let modes = [
+        mk_src(adapter, 1, 0), fixture_signal(adapter, 1),
+        mk_src(v_adapter, 10, 1920), fixture_signal(v_adapter, 10),
+        mk_src(adapter, 2, 3840), fixture_signal(adapter, 2),
+    ];
+
+    assert!(super::recovery::check_saved_layout_with_all(&paths, &modes, &paths, &modes, &[], None).is_ok());
+    assert!(super::recovery::check_saved_layout_with_all(&paths, &modes, &paths, &modes, &[], Some(&paths)).is_ok());
+}
