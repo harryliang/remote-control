@@ -166,7 +166,7 @@ pub(super) fn chrome_accent_text() -> Color32 {
     pal().accent_text
 }
 pub(super) fn chrome_nav_shadow() -> Color32 {
-    if theme::light() { pal().shadow } else { rgba(0x000000, 0.25) }
+    if theme::light() { rgba(0x282c36, 0.12) } else { rgba(0x000000, 0.30) }
 }
 
 /// A blurred rounded rect, `blur` the width of its soft edge (CSS blur
@@ -268,7 +268,7 @@ pub(super) fn chrome_nav_ind(ui: &egui::Ui, slot: egui::layers::ShapeIdx, on: Re
     };
     let rect = Rect::from_center_size(pos2(on.center().x, y + on.height() / 2.0), vec2(on.width() * sx, on.height() * sy));
     let c = pal();
-    let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 4.0)), 6.0, 28.0, chrome_nav_shadow());
+    let shadow = chrome_shadow(rect.shrink(4.0).translate(vec2(0.0, 3.0)), 6.0, 18.0, chrome_nav_shadow());
     let fill = egui::Shape::rect_filled(rect, 10.0, c.nav_ind);
     let mut shapes = vec![shadow, fill, chrome_top_light(rect, 10.0, c.btn_rim)];
     if c.tinted {
@@ -557,7 +557,7 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
         p.text(
             pos2(bar.left() + 109.0, bar.center().y),
             Align2::LEFT_CENTER,
-            "Remote Control",
+            tr("远程控制", "Remote Control"),
             FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
             pal().text2,
         );
@@ -569,7 +569,7 @@ pub(super) fn chrome_titlebar(ui: &mut egui::Ui) {
     p.text(
         pos2(bar.left() + 39.0, bar.center().y),
         Align2::LEFT_CENTER,
-        "Remote Control",
+        tr("远程控制", "Remote Control"),
         FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
         pal().text2,
     );

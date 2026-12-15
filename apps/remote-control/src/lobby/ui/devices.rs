@@ -65,30 +65,30 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
     let (s, color, busy) = match d.status {
         Status::Online { rtt_ms, path } => {
             let way = match path {
-                PathKind::Direct => tr(" · 直连", " · Direct"),
-                PathKind::Relay => tr(" · 经自建中转", " · Private Relay"),
-                PathKind::Public => tr(" · 正在尝试直连", " · Finding Direct"),
+                PathKind::Direct => tr("直连", "Direct"),
+                PathKind::Relay => tr("中转", "Relay"),
+                PathKind::Public => tr("尝试直连", "Finding direct"),
                 PathKind::None => "",
             };
-            let ver = if d.version.is_empty() {
-                String::new()
-            } else {
-                format!(" · v{}", d.version)
-            };
-            // This is the lobby's device connection, not the viewer's media link.
-            // A missing selected path or zero sample means no RTT is available yet.
-            let online = tr("在线", "Online");
-            let link = tr("设备连接", "Device link");
-            let label = if matches!(path, PathKind::None) {
-                format!("{online} · {}{ver}", tr("设备连接路径待确认", "Device link: path pending"))
+            // The dot already says "online"; the line only adds what it cannot:
+            // how the link is made and how good it is. Version lives in the tooltip.
+            let (speed, color) = if matches!(path, PathKind::None) {
+                (tr("连接中…", "Connecting…").to_string(), pal().text3)
             } else if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
-                format!("{online} · {}{way}{ver}", tr("设备连接延迟待测", "Device link: latency pending"))
-            } else if rtt_ms < 1.0 {
-                format!("{online} · {link} <1 ms{way}{ver}")
+                (tr("测速中", "Measuring").to_string(), pal().text3)
             } else {
-                format!("{online} · {link} {rtt_ms:.0} ms{way}{ver}")
+                let s = if rtt_ms < 1.0 { "<1 ms".to_string() } else { format!("{rtt_ms:.0} ms") };
+                let col = if rtt_ms < 40.0 {
+                    pal().green
+                } else if rtt_ms < 100.0 {
+                    pal().amber_text
+                } else {
+                    pal().danger
+                };
+                (s, col)
             };
-            (label, pal().text3, false)
+            let label = if way.is_empty() { speed } else { format!("{way} · {speed}") };
+            (label, color, false)
         }
         Status::Checking => (tr("正在连接…", "Connecting…").into(), pal().text3, true),
         Status::Offline => (tr("离线", "Offline").into(), pal().text3, false),
@@ -416,7 +416,12 @@ pub(super) fn dev_edge_light(p: &egui::Painter, rect: Rect, r: f32, color: Color
 
 /// `--sh-sm`: the shadow under cards, (dy, blur, spread, colour).
 pub(super) fn dev_sh_sm() -> (f32, f32, f32, Color32) {
-    if theme::light() { (6.0, 16.0, -8.0, pal().shadow) } else { (6.0, 18.0, -6.0, pal().shadow) }
+    // Fluent 2: a tight, quiet shadow under a crisp 1px rim.
+    if theme::light() {
+        (2.0, 8.0, -3.0, rgba(0x282c36, 0.10))
+    } else {
+        (3.0, 10.0, -4.0, rgba(0x000000, 0.30))
+    }
 }
 
 /// `--sh-md`: popups, two shadows.
@@ -869,6 +874,17 @@ pub(super) fn self_form_icon_with(form: u8, fallback: impl FnOnce() -> u8) -> ch
     }
 }
 
+/// The system a device runs, for the small badge by its name.
+pub(super) fn platform_label(d: &Dev) -> Option<&'static str> {
+    match d.platform {
+        rc_proto::proto::PLATFORM_WINDOWS => Some("Windows"),
+        rc_proto::proto::PLATFORM_MACOS => Some("macOS"),
+        rc_proto::proto::PLATFORM_LINUX => Some("Linux"),
+        rc_proto::proto::PLATFORM_ANDROID => Some("Android"),
+        _ => None,
+    }
+}
+
 pub(super) fn mobile_uncontrollable_msg(form: u8) -> &'static str {
     if form == rc_proto::proto::FORM_TABLET {
         tr("平板只能控制电脑，不能被控制", "Tablets can control PCs but can't be controlled")
@@ -908,7 +924,7 @@ impl App {
                 (tr("临时设备", "Temporary Devices"), tr("关窗口后移除", "Removed when window closes"), |d| !d.listed),
             ];
             let mut any = false;
-            for (title, note, is) in kinds {
+            for (i, (title, note, is)) in kinds.into_iter().enumerate() {
                 let ds: Vec<&Dev> = snap.devs.iter().filter(|d| is(d)).collect();
                 if ds.is_empty() {
                     continue;
@@ -917,7 +933,13 @@ impl App {
                     ui.add_space(22.0);
                 }
                 any = true;
-                section_head(ui, title, Some(note));
+                // The permission note of a listed group is a control, not a label:
+                // it switches the whole group between asking and auto-accepting.
+                if i < 2 {
+                    section_head_with(ui, title, None, |ui| self.access_pill(ui, &ds));
+                } else {
+                    section_head(ui, title, Some(note));
+                }
                 self.dev_grid(ui, &ds, &sessions, at_own_relay);
             }
             let empty = !any && !snap.me.is_empty();
@@ -925,6 +947,74 @@ impl App {
             if empty {
                 self.dev_empty(ui, snap.host_only);
             }
+        });
+    }
+
+    /// The pill after a listed group's title (「连入需确认」 / 「连入免确认」):
+    /// a menu that sets the whole group at once. Per-device changes stay in
+    /// the card's 「…」.
+    pub(super) fn access_pill(&mut self, ui: &mut egui::Ui, ds: &[&Dev]) {
+        let c = pal();
+        let ctx = ui.ctx().clone();
+        let all_auto = ds.iter().all(|d| d.auto);
+        let any_auto = ds.iter().any(|d| d.auto);
+        let label = if all_auto {
+            tr("连入免确认", "Auto-accept")
+        } else if any_auto {
+            tr("连入：混合", "Mixed")
+        } else {
+            tr("连入需确认", "Ask first")
+        };
+        let g = dev_text(ui, label, 11.5, false, c.text3);
+        let w = (10.0 + 11.0 + 4.0 + g.size().x + 6.0 + 9.0 + 10.0).ceil();
+        let (rect, r) = ui.allocate_exact_size(vec2(w, 22.0), Sense::click());
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+        let ht = dev_tween(&ctx, r.id.with("hot"), r.hovered() as u8 as f32, 0.18, dev_ease);
+        let open = egui::Popup::is_id_open(&ctx, r.id.with("popup"));
+        let on = ht.max(open as u8 as f32);
+        let p = ui.painter();
+        p.rect_filled(rect, 11.0, c.fill.lerp_to_gamma(c.fill_hover, on));
+        p.rect_stroke(rect, 11.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+        let fg = c.text3.lerp_to_gamma(c.text, on);
+        dev_glyph(p, pos2(rect.left() + 10.0 + 5.5, rect.center().y), ic::SHIELD, 11.0, fg, 0.0);
+        p.galley(pos2(rect.left() + 10.0 + 11.0 + 4.0, rect.center().y - g.size().y / 2.0), dev_text(ui, label, 11.5, false, fg), fg);
+        dev_glyph(p, pos2(rect.right() - 10.0 - 4.5, rect.center().y), ic::CHEVRON_DOWN, 9.0, fg, 0.0);
+        let hint = tr(
+            "本组设备连入本机时是否需要确认",
+            "Whether this group needs approval to connect here",
+        );
+        let r = r.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let toggle_hint = tr(
+            "开启后本组设备连入免确认；关闭后每次连入都需本机确认。逐台设置请在卡片的「…」中调整。",
+            "On: this group connects without asking. Off: every connection needs approval. Per device, use the card's … menu.",
+        );
+        egui::Popup::menu(&r).align(RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
+            ui.set_width(MENU_WIDTH);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let head = if is_en() {
+                format!("{} devices in this group", ds.len())
+            } else {
+                format!("本组 {} 台设备", ds.len())
+            };
+            ui.add(egui::Label::new(RichText::new(head).size(11.0).color(pal().text3)));
+            if menu_toggle(ui, ic::SHIELD, tr("连入免确认", "Auto-accept"), all_auto, false, toggle_hint).clicked() {
+                let next = !all_auto;
+                let n = ds.len();
+                for d in ds {
+                    self.b.act(&format!("auto\t{}\t{}", d.id, next as u8));
+                }
+                let msg = if next {
+                    if is_en() { format!("{n} devices now connect without asking") } else { format!("{n} 台设备以后连入本机免确认") }
+                } else if is_en() {
+                    format!("{n} devices will ask before connecting")
+                } else {
+                    format!("{n} 台设备以后连入本机需确认")
+                };
+                self.toast(Tone::Ok, msg);
+            }
+            menu_sep(ui);
+            let tip = tr("重命名、删除、文件传输等在每台设备的卡片「…」里", "Rename, remove, file transfer: the card's … menu");
+            ui.add(egui::Label::new(RichText::new(tip).size(11.5).color(pal().text3)));
         });
     }
 
@@ -1753,6 +1843,13 @@ impl App {
 
         let card = ui.interact(rect, id, Sense::click());
         card.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &d.name));
+        // The version is for troubleshooting, not everyday scanning: on hover.
+        let card = if d.version.is_empty() {
+            card
+        } else {
+            let os = platform_label(d).map(|s| format!("{s} · ")).unwrap_or_default();
+            card.on_hover_text(format!("{os}v{}", d.version))
+        };
         if self.scroll_to_dev == Some(d.id) {
             self.scroll_to_dev = None;
             ui.scroll_to_rect(rect, Some(Align::Center));
@@ -1939,39 +2036,28 @@ impl App {
                 btns.push((tr("取消", "Cancel"), DevLook::Ghost, None, Act::Cancel, named("取消控制", "Cancel controlling")));
             }
         }
+        // The main action is a real button, not a hover hint: connecting is
+        // never a guess about whether the card itself is clickable.
         let hint = match tap {
             _ if !btns.is_empty() => None,
-            Tap::Control => Some((tr("控制", "Control"), false)),
-            Tap::Why => Some((tr("查看原因", "Details"), true)),
+            Tap::Control => Some((tr("连接", "Connect"), DevLook::Primary, false)),
+            Tap::Why => Some((tr("查看原因", "Details"), DevLook::Ghost, true)),
             _ => None,
         };
-        if let Some((text, why_look)) = hint {
-            // `.hint7`: not a button, the card takes the click.
-            let hw = dev_tween(&ctx, id.with("hint-w"), hot as u8 as f32, 0.25, dev_ease);
-            let ho = dev_tween(&ctx, id.with("hint-o"), hot as u8 as f32, 0.18, dev_css_ease);
-            let hs = dev_tween(&ctx, id.with("hint-s"), hot as u8 as f32, 0.45, dev_spring);
-            let g = dev_text(ui, text, 12.0, false, Color32::PLACEHOLDER);
-            let w = (96.0 * hw).min(g.size().x + 24.0 * hw);
+        let mut hint_clicked = false;
+        if let Some((text, look, why_look)) = hint {
             x -= 4.0;
-            let hr = Rect::from_min_max(pos2(x - w, cy - 13.0), pos2(x, cy + 13.0));
-            x -= w - 4.0 + 4.0 * hw;
-            if ho > 0.01 && w > 1.0 {
-                let mark = dev_mark(ui);
-                let hp = if hw < 0.995 { p.with_clip_rect(p.clip_rect().intersect(hr)) } else { p.clone() };
-                let fg = if why_look {
-                    hp.rect_filled(hr, 13.0, c.fill_hover.gamma_multiply(ho));
-                    c.text
-                } else if theme::light() {
-                    let (hi, lo) = (hex(0x2c2d33).gamma_multiply(ho), hex(0x1b1c20).gamma_multiply(ho));
-                    dev_fill(&hp, hr, 13.0, |q| dev_linear(hr, 180.0, &[(0.0, hi), (1.0, lo)], q));
-                    hex(0xffffff)
+            let btn = DevBtn::new(text, look, 28.0, 12.0, 13.0);
+            let bw = btn.width(ui);
+            let hr = btn.show_at(ui, id.with("hint-btn"), x, cy);
+            x -= bw + 4.0;
+            if hr.clicked() {
+                hint_clicked = true;
+                if why_look {
+                    self.why = if self.why == Some(d.id) { None } else { Some(d.id) };
                 } else {
-                    hp.rect_filled(hr, 13.0, hex(0xf2f2f4).gamma_multiply(ho));
-                    hex(0x16171b)
-                };
-                hp.galley(pos2(hr.left() + 12.0 * hw, cy - g.size().y / 2.0), g, fg.gamma_multiply(ho));
-                let t = egui::emath::TSTransform::from_translation(vec2(6.0 * (1.0 - hs), 0.0)) * dev_scale_about(hr.center(), 0.9 + 0.1 * hs);
-                dev_transform_since(ui, mark, t, hw < 0.995);
+                    self.b.control(d.id, &d.name);
+                }
             }
         }
         let mut act = None;
@@ -2042,8 +2128,23 @@ impl App {
                 }
             }
         } else {
-            let name_g = one_line(ui, &d.name, font(13.5), lit(c.text), tw);
+            // The OS in a tiny badge after the name: cross-system shortcuts differ,
+            // so it matters before connecting. Its room is kept, the name gives way.
+            let os_label = platform_label(d);
+            let badge_w = os_label
+                .map(|os| dev_text(ui, os, 9.5, false, c.text3).size().x + 10.0 + 7.0)
+                .unwrap_or(0.0);
+            let name_g = one_line(ui, &d.name, font(13.5), lit(c.text), tw - badge_w);
+            let name_w = name_g.size().x;
             p.galley(pos2(tx, rect.top() + 21.8 - name_g.size().y / 2.0), name_g, c.text);
+            if let Some(os) = os_label {
+                let og = dev_text(ui, os, 9.5, false, c.text3);
+                let ox = tx + name_w + 7.0;
+                let ow = og.size().x + 10.0;
+                let pill = Rect::from_min_size(pos2(ox, rect.top() + 21.8 - 8.0), vec2(ow, 16.0));
+                p.rect_filled(pill, 8.0, c.fill);
+                p.galley(pos2(pill.left() + 5.0, pill.center().y - og.size().y / 2.0), og, c.text3);
+            }
         }
         if spin {
             dev_spin(ui, pos2(tx + 6.5, sub_cy));
@@ -2055,9 +2156,21 @@ impl App {
         if ctl {
             p.rect_stroke(rect, DEV_RADIUS, Stroke::new(1.5, c.green), StrokeKind::Inside);
         } else {
+            // A hairline first, so the edge stays crisp on the light backdrop;
+            // the gradient rim then adds its light on top.
+            p.rect_stroke(
+                rect,
+                DEV_RADIUS,
+                Stroke::new(1.0, if theme::light() { rgba(0x0f172a, 0.05) } else { rgba(0xffffff, 0.04) }),
+                StrokeKind::Inside,
+            );
             rim(&p, rect, DEV_RADIUS);
             if asked {
                 dev_ask_rim(&p, rect, DEV_RADIUS, ask_wave_x);
+            }
+            // Picked with one click, before the second one connects.
+            if self.selected == Some(d.id) && !ctl {
+                p.rect_stroke(rect, DEV_RADIUS, Stroke::new(1.5, dev_blue().gamma_multiply(0.75)), StrokeKind::Inside);
             }
         }
         dev_transform_since(ui, start, dev_scale_about(rect.center(), press), false);
@@ -2065,9 +2178,18 @@ impl App {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if card.clicked() {
+        if card.double_clicked() {
+            if tap == Tap::Control {
+                self.selected = None;
+                self.b.control(d.id, &d.name);
+            }
+        } else if card.clicked() && !hint_clicked {
             match tap {
-                Tap::Control => self.b.control(d.id, &d.name),
+                // One click picks the card, so a stray click cannot start a
+                // session; the 连接 button or a double click starts it.
+                Tap::Control => {
+                    self.selected = if self.selected == Some(d.id) { None } else { Some(d.id) };
+                }
                 Tap::Why => self.why = if self.why == Some(d.id) { None } else { Some(d.id) },
                 Tap::Phone => self.toast(Tone::Info, mobile_uncontrollable_msg(d.form)),
                 Tap::Offline => {

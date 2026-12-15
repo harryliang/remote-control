@@ -264,6 +264,8 @@ pub struct App {
     #[cfg(target_os = "macos")]
     permissions: mac_permissions::PermissionGuide,
     pub(super) renaming: Option<(EndpointId, String)>,
+    /// The device picked with one click; a second click (or 连接) controls it.
+    pub(super) selected: Option<EndpointId>,
     /// The unreachable device whose explanation is open.
     pub(super) why: Option<EndpointId>,
     confirm: Option<Confirm>,
@@ -334,6 +336,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 seen_notice: None,
                 cards: Cards::default(),
                 renaming: None,
+                selected: None,
                 why: None,
                 confirm: None,
                 text_send: None,

@@ -791,10 +791,13 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                     idx = mons.len() - 1;
                     window::set_no_display(false);
                     window::set_monitors(idx, &mons);
-                    let pic = window::picture();
-                    if !pic.is_invalid() {
-                        unsafe {
-                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(pic), None, false);
+                    #[cfg(windows)]
+                    {
+                        let pic = window::picture();
+                        if !pic.is_invalid() {
+                            unsafe {
+                                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(pic), None, false);
+                            }
                         }
                     }
                 }
